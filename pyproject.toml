@@ -10,7 +10,7 @@ readme = "README.md"
 # SPDX license expressions and license-files need setuptools 77.
 license = "Apache-2.0 AND MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
-# granite-switch 0.1.1 requires Python 3.11-3.13.
+# granite-switch (0.1.1 and the pinned commit) requires Python 3.11-3.13.
 requires-python = ">=3.11"
 # fastapi, pydantic and starlette are already vLLM runtime dependencies, so they are not
 # declared here. That avoids a resolver conflict with the versions the vLLM image pins.
@@ -21,8 +21,22 @@ dependencies = []
 # running this package's own tests/lint outside a vLLM container (e.g. in CI).
 # httpx backs fastapi's TestClient for the route-level tests in test_decisions.py;
 # jsonschema validates both routes against published schemas (tests/specs.py); typesafe-sdk
-# (MIT) supplies jev's wire models for the /v1/systemone schema test.
-dev = ["fastapi", "pydantic", "pytest", "ruff==0.17.1", "ty==0.0.90", "httpx", "jsonschema", "typesafe-sdk==0.7.5"]
+# (MIT) supplies jev's wire models for the /v1/systemone schema test. transformers and jinja2 build the
+# synthetic tokenizer for tests/test_decision_specs.py, which also needs granite-switch itself:
+# `pip install --no-deps -r requirements-granite-switch.txt` (--no-deps skips its torch dependency,
+# which those tests do not use); without it they skip.
+dev = [
+    "fastapi",
+    "pydantic",
+    "pytest",
+    "ruff==0.17.1",
+    "ty==0.0.90",
+    "httpx",
+    "jsonschema",
+    "typesafe-sdk==0.7.5",
+    "transformers==5.17.0",
+    "jinja2",
+]
 
 [project.entry-points."vllm.endpoint_plugins"]
 granite_switch_decision = "granite_switch_decision.plugin:register"

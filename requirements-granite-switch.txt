@@ -1,0 +1,9 @@
+# The granite-switch install for the image (Dockerfile) and for CI. One line, so switching back is one edit.
+#
+# decision_spec, which this plugin renders decision prompts with, is not in a PyPI release yet, so
+# this pins the commit on granite-switch's main that has it (generative-computing/granite-switch#182,
+# #183 and the role-header control-token fix). It is a source archive, so the image needs no git.
+#
+# Once a release includes it, replace the requirement line with the release:
+#   granite-switch[audio]==<version>
+granite-switch[audio] @ https://github.com/generative-computing/granite-switch/archive/54bc2cdbb859a121c0a38f400d3a464d3cb85833.tar.gz

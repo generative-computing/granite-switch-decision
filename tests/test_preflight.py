@@ -157,13 +157,16 @@ def test_main_rejects_wrong_arguments(capsys):
 
 
 def test_default_matches_the_installed_granite_switch():
-    """The constant is copied from granite-switch; fail if the installed copy has moved on."""
+    """The constant is copied from granite-switch; fail if the installed copy has moved on.
+    0.1.1 defines it in vllm/audio/asr.py, later commits in config.py."""
     spec = importlib.util.find_spec("granite_switch")
     if spec is None or not spec.submodule_search_locations:
         pytest.skip("granite-switch is not installed")
-    asr = Path(next(iter(spec.submodule_search_locations))) / "vllm" / "audio" / "asr.py"
-    if not asr.is_file():
-        pytest.skip("this granite-switch has no vllm/audio/asr.py")
-    found = re.search(r'^DEFAULT_ASR_MODEL_ID\s*=\s*"([^"]+)"', asr.read_text(), re.MULTILINE)
-    assert found, "DEFAULT_ASR_MODEL_ID not found in granite-switch's asr.py"
+    root = Path(next(iter(spec.submodule_search_locations)))
+    sources = [path for path in (root / "vllm" / "audio" / "asr.py", root / "config.py") if path.is_file()]
+    if not sources:
+        pytest.skip("this granite-switch has neither vllm/audio/asr.py nor config.py")
+    pattern = re.compile(r'^DEFAULT_ASR_MODEL_ID\s*=\s*"([^"]+)"', re.MULTILINE)
+    found = next((m for path in sources if (m := pattern.search(path.read_text()))), None)
+    assert found, "DEFAULT_ASR_MODEL_ID not found in granite-switch's asr.py or config.py"
     assert found.group(1) == DEFAULT
