@@ -5,7 +5,13 @@ Both routes validate their own wire format, translate to one internal question s
 answer through `openai_serving_chat.create_chat_completion`, the same engine call
 `/v1/chat/completions` uses. Each question is one exact read of its option labels'
 logprobs (`logprob_token_ids`, chunked above vLLM's 128-id cap). The adapter-specific
-prompt is built by the renderer named in `DECISION_RENDERER`.
+prompt is built from the checkpoint's own `decision_specs` when it publishes them (see
+`decision_specs.py`), else by the renderer named in `DECISION_RENDERER`.
+
+Deprecated: Granite Switch now has its own `/v1/systemone` route
+(`granite_switch.vllm.structured_decisions`, vLLM 0.32). Use that unless you need
+`/v1/decisions`, or a vLLM older than 0.32. This plugin is still fixed and tested for those
+cases.
 """
 
 from __future__ import annotations
@@ -25,6 +31,8 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 from pydantic import ValidationError as PydanticValidationError
 from starlette.routing import Match
+
+from granite_switch_decision.decision_specs import QuestionError, SpecRenderer, load_decision_specs
 
 if TYPE_CHECKING:
     from argparse import Namespace
@@ -69,6 +77,38 @@ def _load_renderer():
         return getattr(module, func_name)
     except AttributeError as e:
         raise RuntimeError(f"{_RENDERER_ENV}={path!r}: module {module_name!r} has no attribute {func_name!r}") from e
+
+
+def _resolve_spec_adapter_name(default_adapter: str | None, decision_specs: dict[str, Any]) -> str:
+    """The decision adapter to serve when the checkpoint publishes `decision_specs`:
+    `DECISION_ADAPTER_NAME` if set (it must have a spec), else the checkpoint's `decision_adapter`."""
+    override = os.environ.get(_ADAPTER_NAME_ENV)
+    if override:
+        if override in decision_specs:
+            return override
+        raise RuntimeError(
+            f"{_ADAPTER_NAME_ENV}={override!r} has no entry in this checkpoint's "
+            f"decision_specs {sorted(decision_specs)!r}"
+        )
+    if default_adapter is None:
+        raise RuntimeError("this checkpoint's decision_specs name no default decision_adapter")
+    return default_adapter
+
+
+def _refuse_legacy_renderer_settings() -> None:
+    """With `decision_specs` the checkpoint owns the prompt. A custom renderer or the experimental
+    system prompt would be silently ignored, so refuse them; the marker is ignored on purpose (the
+    image sets a default)."""
+    if os.environ.get(_RENDERER_ENV):
+        raise RuntimeError(
+            f"{_RENDERER_ENV} is set, but this checkpoint publishes decision_specs, which build the prompt: "
+            f"unset {_RENDERER_ENV}"
+        )
+    if os.environ.get("DECISION_EXPERIMENTAL_SYSTEM_PROMPT", "0") != "0":
+        raise RuntimeError(
+            "DECISION_EXPERIMENTAL_SYSTEM_PROMPT is set, but this checkpoint publishes decision_specs, "
+            "whose own system_prompt applies: unset it"
+        )
 
 
 def _resolve_adapter_name(chat) -> str:
@@ -831,7 +871,13 @@ async def _answer_question(
         descs = list(q.criteria)
         keys = [str(i) for i in range(len(descs))]
 
-    msgs, label_ids = renderer(tok, state, q.instructions, descs)
+    if isinstance(renderer, SpecRenderer):
+        try:
+            msgs, label_ids = renderer.render(q.type, state, q.instructions, q.criteria)
+        except QuestionError as e:
+            raise EngineError(f"question {name!r}: {e}", 400) from e
+    else:
+        msgs, label_ids = renderer(tok, state, q.instructions, descs)
 
     # Over 128 labels: one request per chunk over the same prompt, so chunks can share the prefix cache.
     async def read(chunk: list[int]):
@@ -1254,6 +1300,17 @@ class DecisionPlugin:
         state.decision_served_model = state.decision_served_names[0]
         _warn_if_speculative(args)
         # A bad adapter name or renderer must stop the server, not serve wrong answers.
+        default_adapter, decision_specs = load_decision_specs(chat.model_config.hf_config)
+        if decision_specs:
+            # The checkpoint publishes its own prompt: render from it, and ignore the legacy
+            # marker (a header-triggered adapter has none). `SpecRenderer.build` runs the activation probe.
+            _refuse_legacy_renderer_settings()
+            state.decision_adapter_name = _resolve_spec_adapter_name(default_adapter, decision_specs)
+            state.decision_renderer = SpecRenderer.build(
+                state.decision_tokenizer, state.decision_adapter_name, decision_specs
+            )
+            state.decision_limiter = _Limiter(_max_concurrent())
+            return
         state.decision_adapter_name = _resolve_adapter_name(chat)
         state.decision_renderer = _load_renderer()
         state.decision_limiter = _Limiter(_max_concurrent())
