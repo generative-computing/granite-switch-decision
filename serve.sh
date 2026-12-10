@@ -7,7 +7,7 @@
 #   MAX_MODEL_LEN (32768), GPU_MEMORY_UTILIZATION (0.90), PORT (8000), SERVED_MODEL_NAME
 #   STARTUP_MODE (default), CUDA_GRAPH_SIZES, CACHE_DIR (/cache): optional startup tuning; see
 #                           README, "Fast startup". All default to today's behaviour.
-#   DECISION_ADAPTER_NAME  default "decision"; DECISION_INVOCATION_MARKER, see README
+#   DECISION_ADAPTER_NAME  unset by default (the checkpoint's own decision adapter); DECISION_INVOCATION_MARKER, see README
 #   DECISION_SPEECH_INPUT  default 0: speech input is switched off, so no speech model is needed.
 #                           1 keeps the checkpoint's speech input; see README, "Speech input".
 set -e
@@ -21,8 +21,6 @@ case "${DECISION_SPEECH_INPUT:-0}" in
     *) echo "DECISION_SPEECH_INPUT must be 0 or 1, not '$DECISION_SPEECH_INPUT'" >&2; exit 2 ;;
 esac
 TP=${TENSOR_PARALLEL_SIZE:-$(python3 -c "import torch; print(max(torch.cuda.device_count(), 1))")}
-export DECISION_ADAPTER_NAME=${DECISION_ADAPTER_NAME:-decision}
-
 # Startup tuning. Every option defaults to today's behaviour; a value that is set but not one
 # of the listed ones stops the server rather than silently serving with unexpected settings.
 STARTUP_ARGS=()

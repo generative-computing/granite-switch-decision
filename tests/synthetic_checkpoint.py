@@ -9,6 +9,7 @@ Everything here is written for the tests; none of it is a real model's.
 
 from __future__ import annotations
 
+import copy
 from types import SimpleNamespace
 
 SPECIAL_TOKENS = [
@@ -16,25 +17,38 @@ SPECIAL_TOKENS = [
     "<|start_of_role|>",
     "<|end_of_role|>",
     "<|decision|>",
+    "<|other|>",
     "<|pad|>",
     "<|unk|>",
 ]
 
-# `<|decision|>` replaces the last user turn's `<|start_of_role|>`: the adapter is triggered
-# by that header, so the question text carries no invocation marker.
-CHAT_TEMPLATE = (
-    "{%- set ns = namespace(last_user=-1) -%}"
-    "{%- for m in messages -%}"
-    "{%- if m.role == 'user' -%}{%- set ns.last_user = loop.index0 -%}{%- endif -%}"
-    "{%- endfor -%}"
-    "{%- for m in messages -%}"
-    "{%- if adapter_name is defined and adapter_name == 'decision' and loop.index0 == ns.last_user -%}"
-    "<|decision|>"
-    "{%- else -%}<|start_of_role|>{%- endif -%}"
-    "{{ m.role }}<|end_of_role|>{{ m.content }}<|end_of_text|>\n"
-    "{%- endfor -%}"
-    "{%- if add_generation_prompt -%}<|start_of_role|>assistant<|end_of_role|>{%- endif -%}"
-)
+ADAPTERS = ("decision", "other")
+
+
+def chat_template(*, activation_condition: str = "true") -> str:
+    """A header-triggered adapter's template: the adapter's control token replaces the last user turn's
+    `<|start_of_role|>`, so the question text carries no invocation marker. With `enable_thinking`
+    false the generation prompt ends in an empty think block, as Granite templates do, so a read that
+    does not send it renders different tokens. `activation_condition` is an extra Jinja condition."""
+    return (
+        "{%- set ns = namespace(last_user=-1) -%}"
+        "{%- for m in messages -%}"
+        "{%- if m.role == 'user' -%}{%- set ns.last_user = loop.index0 -%}{%- endif -%}"
+        "{%- endfor -%}"
+        "{%- for m in messages -%}"
+        f"{{%- if adapter_name is defined and adapter_name in {list(ADAPTERS)!r} and ({activation_condition})"
+        " and loop.index0 == ns.last_user -%}"
+        "<|{{ adapter_name }}|>"
+        "{%- else -%}<|start_of_role|>{%- endif -%}"
+        "{{ m.role }}<|end_of_role|>{{ m.content }}<|end_of_text|>\n"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}<|start_of_role|>assistant<|end_of_role|>"
+        "{%- if enable_thinking is defined and not enable_thinking -%}<think></think>{%- endif -%}"
+        "{%- endif -%}"
+    )
+
+
+CHAT_TEMPLATE = chat_template()
 
 USER_HEADER = "<|start_of_role|>user<|end_of_role|>"
 CONTROL_TOKEN = "<|decision|>"
@@ -57,43 +71,50 @@ def make_tokenizer():
         chat_template=CHAT_TEMPLATE,
     )
     # The role and control tokens, as the real checkpoint's added tokens.
-    tok.add_special_tokens({"additional_special_tokens": SPECIAL_TOKENS[1:4]})
+    tok.add_special_tokens({"additional_special_tokens": SPECIAL_TOKENS[1:5]})
     return tok
 
 
-def specs(*, noul_order=("no", "yes"), noul_fallback=None, system_prompt=None, labels="letters"):
-    """A `decision_specs` entry shaped like the composer writes it into config.json."""
-    return {
-        "decision": {
-            "activation": "generation",
-            "empty_state": "(empty)",
-            "invocation_marker": "",
-            "labels": labels,
-            "messages": [
-                {"role": "user", "content": "State:\n{state}"},
-                {
-                    "role": "user",
-                    "content": (
-                        "Question:\n{instructions}\n\nOptions:\n{options}\n\nReply with exactly one option label."
-                    ),
-                },
-            ],
-            "option_line": "{label}: {text}",
-            "option_separator": "\n",
-            "question_types": {
-                "choice": {"fallback_text": {}, "order": None},
-                "noul": {
-                    "fallback_text": noul_fallback
-                    if noul_fallback is not None
-                    else {"no": "No / false", "yes": "Yes / true"},
-                    "order": list(noul_order),
-                },
-                "score": {"fallback_text": {}, "order": None},
+def specs(
+    *,
+    noul_order=("no", "yes"),
+    noul_fallback=None,
+    system_prompt=None,
+    labels="letters",
+    request_instructions="reject",
+    adapters=("decision",),
+):
+    """`decision_specs` shaped like the composer writes it into config.json, one entry per adapter."""
+    entry = {
+        "activation": "generation",
+        "empty_state": "(empty)",
+        "invocation_marker": "",
+        "labels": labels,
+        "messages": [
+            {"role": "user", "content": "State:\n{state}"},
+            {
+                "role": "user",
+                "content": (
+                    "Question:\n{instructions}\n\nOptions:\n{options}\n\nReply with exactly one option label."
+                ),
             },
-            "request_instructions": "reject",
-            "system_prompt": system_prompt,
-        }
+        ],
+        "option_line": "{label}: {text}",
+        "option_separator": "\n",
+        "question_types": {
+            "choice": {"fallback_text": {}, "order": None},
+            "noul": {
+                "fallback_text": noul_fallback
+                if noul_fallback is not None
+                else {"no": "No / false", "yes": "Yes / true"},
+                "order": None if noul_order is None else list(noul_order),
+            },
+            "score": {"fallback_text": {}, "order": None},
+        },
+        "request_instructions": request_instructions,
+        "system_prompt": system_prompt,
     }
+    return {name: copy.deepcopy(entry) for name in adapters}
 
 
 def hf_config(decision_specs=None, *, decision_adapter="decision", adapter_names=("decision",)):

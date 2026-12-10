@@ -53,8 +53,10 @@ COPY serve.sh /usr/local/bin/serve.sh
 RUN chmod +x /usr/local/bin/serve.sh
 # Endpoint plugins load only when VLLM_PLUGINS names them, and setting it stops vLLM loading
 # any others, so register_granite_switch has to be listed too.
+# DECISION_ADAPTER_NAME is deliberately not set: a checkpoint with decision_specs names its own default
+# decision adapter, and a default here would override it. Without specs the plugin uses the checkpoint's only
+# adapter, else the one named "decision".
 ENV VLLM_PLUGINS=register_granite_switch,granite_switch_decision \
-    DECISION_ADAPTER_NAME=decision \
     DECISION_INVOCATION_MARKER="### DECISION"
 EXPOSE 8000
 ENTRYPOINT ["/usr/local/bin/serve.sh"]
