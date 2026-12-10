@@ -1,5 +1,9 @@
 # granite-switch-decision
 
+> **Deprecated.** Granite Switch now has its own `/v1/systemone` route
+> (`granite_switch.vllm.structured_decisions`, vLLM 0.32). Use that unless you need `/v1/decisions`, or a
+> vLLM older than 0.32. This plugin is still fixed and tested for those cases.
+
 Decision APIs for [Granite Switch](https://github.com/generative-computing/granite-switch)
 ([`granite-switch-4.1-8b`](https://huggingface.co/ibm-granite/granite-switch-4.1-8b) and
 [`-30b`](https://huggingface.co/ibm-granite/granite-switch-4.1-30b) on Hugging Face), as a vLLM
@@ -18,6 +22,14 @@ project makes the decision endpoints usable in the meantime (see [Upstream statu
 
 Each question is answered with one engine read of the adapter's single-token option labels, so
 callers do not need a prompt format, an invocation marker or a label scheme.
+
+How the prompt is built depends on the checkpoint. A checkpoint whose `config.json` has `decision_specs`
+(granite-switch's own decision-prompt layout) is rendered with granite-switch's `granite_switch.decision_spec`,
+the code its `/v1/systemone` route uses, so both routes build the same prompt tokens. The spec supplies the
+labels, the yes/no order and the option text, and a header-triggered adapter needs no invocation marker. A
+checkpoint without `decision_specs`, such as the published `granite-switch-4.1-8b`, keeps the renderer and the
+settings described below. This needs a granite-switch that has `granite_switch.decision_spec`; the image pins one
+(see [Build arguments](#build-arguments)).
 
 With the public Granite Switch checkpoints, results are comparable with those on their model cards.
 
@@ -56,8 +68,8 @@ docker run -d --name gss --gpus all --ipc=host -p 8000:8000 \
 Loading takes a few minutes; follow it with `docker logs -f gss`. `--ipc=host` is vLLM's usual
 setting for shared memory, and it matters most when you run with tensor parallelism.
 
-The image is built `FROM vllm/vllm-openai:v0.30.0` (Docker Hub), and adds `granite-switch[audio]==0.1.1`
-(the standard Switch plugin), `transformers==5.17.0` and this plugin. Both plugins are enabled for you. It
+The image is built `FROM vllm/vllm-openai:v0.30.0` (Docker Hub), and adds `granite-switch[audio]` at a pinned
+commit (the standard Switch plugin), `transformers==5.17.0` and this plugin. Both plugins are enabled for you. It
 has no Granite Switch weights in it: it reads the checkpoint from `/repository` (override with
 `MODEL_DIR`), so the same image serves the 8b and the 30b. The one exception is the `-asr` image, which
 also carries the speech model. We tested the 30b on two 80 GB GPUs; the
@@ -66,7 +78,8 @@ container uses every GPU it can see unless you set `TENSOR_PARALLEL_SIZE`.
 ### Existing vLLM environment
 
 You need Python 3.11 to 3.13 and PyTorch 2.11 or later (CUDA 13 builds are tested). **Use vLLM
-0.30.0**: it is the version the live tests ran on. granite-switch 0.1.1 accepts `vllm>=0.26,<0.31`.
+0.30.0**: it is the version the live tests ran on. granite-switch 0.1.1 accepts `vllm>=0.26,<0.31`; the commit the image pins
+accepts `vllm>=0.26,<0.33`.
 
 ```bash
 pip install "granite-switch[vllm]==0.1.1" "transformers>=5.16"
@@ -77,6 +90,10 @@ vllm serve ibm-granite/granite-switch-4.1-8b --served-model-name granite-switch 
     --dtype bfloat16 --attention-config.flash_attn_version=2 --enable-prompt-tokens-details \
     --hf-overrides '{"asr_enabled": false}'
 ```
+
+That install is for checkpoints without `decision_specs`. A checkpoint with them needs a granite-switch that has
+`granite_switch.decision_spec`, which no PyPI release has yet: install the commit named in
+`requirements-granite-switch.txt` instead (and the `vllm` extra).
 
 List both plugins in `VLLM_PLUGINS`. vLLM loads endpoint plugins only when they are named, and once
 the variable is set it loads nothing else, so leaving out `register_granite_switch` stops the Switch
@@ -211,19 +228,20 @@ name is passed on to `vllm serve`.
 | `STARTUP_MODE` | `default` | `fast` compiles less and captures CUDA graphs only for small batches; `eager` skips compilation and graphs entirely. See [Fast startup](#fast-startup-optional). |
 | `CUDA_GRAPH_SIZES` | vLLM's own set | Comma-separated batch sizes to capture CUDA graphs for, e.g. `1,2,4,8,16,32`. Overrides `fast` mode's set. |
 | `CACHE_DIR` | `/cache` | If writable, vLLM's compile cache and Triton's kernels are kept under it, so mounting a volume there persists them across restarts. Unwritable or unmounted, both stay ephemeral. |
-| `DECISION_ADAPTER_NAME` | `decision` (the plugin alone uses the checkpoint's only adapter, else `decision`) | Which adapter answers. Checked against the checkpoint at startup; an unknown name stops the server. |
-| `DECISION_INVOCATION_MARKER` | none (`### DECISION` in the image) | The text the adapter was trained to activate on. It is required. Startup checks that a probe prompt activates the adapter exactly once and stops if not, but it cannot tell a working marker from the one the adapter was trained on. |
+| `DECISION_ADAPTER_NAME` | `decision` (the plugin alone uses the checkpoint's only adapter, else `decision`) | Which adapter answers. Checked against the checkpoint at startup; an unknown name stops the server. With `decision_specs` it must have a spec, and unset means the checkpoint's `decision_adapter`. |
+| `DECISION_INVOCATION_MARKER` | none (`### DECISION` in the image) | Checkpoints without `decision_specs` only; a checkpoint with them ignores it. The text the adapter was trained to activate on. It is required. Startup checks that a probe prompt activates the adapter exactly once and stops if not, but it cannot tell a working marker from the one the adapter was trained on. |
 | `DECISION_SPEECH_INPUT` | `0` | `1` keeps speech input; see [Speech input](#speech-input-optional). |
 | `DECISION_MAX_CONCURRENT_REQUESTS` | `0` (no cap) | Decision requests allowed in flight across both routes. Past the cap a request gets 503 at once, so a burst cannot queue ahead of chat. |
-| `DECISION_RENDERER` | `granite_switch_decision.renderer:render` | A `module:function` that builds the prompt and label ids, for an adapter trained differently. |
-| `DECISION_EXPERIMENTAL_SYSTEM_PROMPT` | `0` | Experimental, may be removed. `1` adds the trained decision-engine system prompt, as used for the model card's published score. It stops chat requests sharing the decision prefix cache. |
+| `DECISION_RENDERER` | `granite_switch_decision.renderer:render` | A `module:function` that builds the prompt and label ids, for an adapter trained differently. Checkpoints without `decision_specs` only: with them, setting it stops startup. |
+| `DECISION_EXPERIMENTAL_SYSTEM_PROMPT` | `0` | Checkpoints without `decision_specs` only: with them, setting it stops startup (the spec's own system prompt applies). Experimental, may be removed. `1` adds the trained decision-engine system prompt, as used for the model card's published score. It stops chat requests sharing the decision prefix cache. |
 
 Both routes share these settings; nothing is configured per route.
 
 ### Build arguments
 
-`GRANITE_SWITCH_VERSION` (default `0.1.1`) is the granite-switch release to install, with its `audio`
-extra. `WITH_ASR=1` bakes in the speech model. `ASR_MODEL` and `ASR_REVISION` name the Hub repository
+The granite-switch install is the one line in `requirements-granite-switch.txt`, with its `audio` extra. It
+is a commit of granite-switch's main for now, because `granite_switch.decision_spec` is not in a PyPI release
+yet; once one has it, replace the line with `granite-switch[audio]==<version>`. `WITH_ASR=1` bakes in the speech model. `ASR_MODEL` and `ASR_REVISION` name the Hub repository
 and the commit that is baked in. The default commit is pinned, so a rebuild does not change when the
 model repository moves. The checkpoint is never a build argument: you mount it when the container runs.
 
