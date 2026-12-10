@@ -27,9 +27,9 @@ AUDIO_MODULES = ("av", "scipy", "soundfile", "soxr")
 _AUDIO_MODULES_ENV = "DECISION_PREFLIGHT_AUDIO_MODULES"
 
 # granite-switch's DEFAULT_ASR_MODEL_ID (0.1.1: granite_switch/vllm/audio/asr.py; later:
-# granite_switch/config.py), used when the checkpoint's `asr_model_id` is null. Later granite-switch
-# no longer falls back to it at serve time (it rejects a null `asr_model_id`). tests/test_preflight.py
-# compares it with the installed copy.
+# granite_switch/config.py), which the composer writes into a new audio checkpoint. granite-switch 0.1.1
+# also used it when `asr_model_id` was null; the pinned commit rejects a null id instead (see
+# `asr_config_problem`). tests/test_preflight.py compares it with the installed copy.
 DEFAULT_ASR_MODEL_ID = "ibm-granite/granite-speech-5.0-470m-turboctc"
 
 _TRUE = {"1", "ON", "YES", "TRUE"}
@@ -49,11 +49,33 @@ def hub_cache_dir(env: Mapping[str, str]) -> Path:
     return home / "hub"
 
 
-def _cached(model_id: str, cache: Path) -> bool:
+def _cached(model_id: str, cache: Path, revision: str | None = None) -> bool:
     if Path(model_id).is_dir():  # a local path, as `asr_model_id` may be
         return True
     snapshots = cache / f"models--{model_id.replace('/', '--')}" / "snapshots"
-    return snapshots.is_dir() and any((snap / "config.json").is_file() for snap in snapshots.iterdir())
+    if not snapshots.is_dir():
+        return False
+    if revision:  # a pinned revision needs its own snapshot; no revision loads main
+        return (snapshots / revision / "config.json").is_file()
+    return any((snap / "config.json").is_file() for snap in snapshots.iterdir())
+
+
+def asr_config_problem(model_dir: Path) -> str | None:
+    """Why granite-switch would refuse this checkpoint's speech config at load, or None. The pinned
+    granite-switch has no default speech model: `asr_enabled` with neither `asr_model_id` nor
+    `asr_bundled_path` raises at load, so catch it here, before the server is up and passing /health."""
+    config_path = model_dir / "config.json"
+    if not config_path.is_file():
+        return None
+    config = json.loads(config_path.read_text())
+    if not config.get("asr_enabled") or config.get("asr_bundled_path") or config.get("asr_model_id"):
+        return None
+    return (
+        "this checkpoint has asr_enabled but no asr_model_id. Serving no longer falls back to a built-in "
+        "ASR model; the config must name it. Re-compose with --enable-audio, or add to the checkpoint's "
+        f'config.json: "asr_model_id": "{DEFAULT_ASR_MODEL_ID}" (and "asr_model_revision"). Checkpoints composed '
+        "before granite-switch 0.1.2 need this. Or leave DECISION_SPEECH_INPUT unset or 0 if you do not need audio."
+    )
 
 
 def missing_asr_model(model_dir: Path, env: Mapping[str, str]) -> str | None:
@@ -64,8 +86,12 @@ def missing_asr_model(model_dir: Path, env: Mapping[str, str]) -> str | None:
     config = json.loads(config_path.read_text())
     if not config.get("asr_enabled") or not _offline(env):
         return None  # speech input off, or online so the model downloads on first use
-    model_id = config.get("asr_model_id") or DEFAULT_ASR_MODEL_ID
-    return None if _cached(model_id, hub_cache_dir(env)) else model_id
+    if config.get("asr_bundled_path"):
+        return None  # the speech model is bundled inside the checkpoint
+    model_id = config.get("asr_model_id")
+    if not model_id:
+        return None  # `asr_config_problem` reports it
+    return None if _cached(model_id, hub_cache_dir(env), config.get("asr_model_revision")) else model_id
 
 
 def missing_audio_modules(model_dir: Path) -> list[str]:
@@ -95,6 +121,10 @@ def main(argv: list[str]) -> int:
             file=sys.stderr,
         )
         return 1
+    problem = asr_config_problem(Path(argv[0]))
+    if problem:
+        print(f"granite-switch-decision: {problem}", file=sys.stderr)
+        return 1
     model_id = missing_asr_model(Path(argv[0]), os.environ)
     if model_id is None:
         return 0
@@ -102,7 +132,8 @@ def main(argv: list[str]) -> int:
         f"granite-switch-decision: this checkpoint enables speech input (asr_enabled in config.json) and needs\n"
         f'the speech model "{model_id}", but the Hub is offline and it is not in the cache at\n'
         f"{hub_cache_dir(os.environ)}. Do one of:\n"
-        "  - use an image built with --build-arg WITH_ASR=1, which bakes the model in\n"
+        "  - use an image built with --build-arg WITH_ASR=1, which bakes the model in (if the config pins\n"
+        "    asr_model_revision, build with --build-arg ASR_REVISION=<that revision>)\n"
         "  - leave speech input off (DECISION_SPEECH_INPUT unset or 0), which decisions do not need\n"
         "  - mount a cache that holds it and point HF_HUB_CACHE at that directory\n"
         "  - set HF_HUB_OFFLINE=0 so the model can be downloaded at startup",
