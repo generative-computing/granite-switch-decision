@@ -29,7 +29,9 @@ def _run(tmp_path: Path, extra_env: dict[str, str], *args: str, asr_enabled: boo
     stub.chmod(0o755)
     model_dir = tmp_path / "model"
     model_dir.mkdir()
-    (model_dir / "config.json").write_text(json.dumps({"asr_enabled": asr_enabled}))
+    (model_dir / "config.json").write_text(
+        json.dumps({"asr_enabled": asr_enabled, "asr_model_id": "ibm-granite/granite-speech-5.0-470m-turboctc"})
+    )
     out = tmp_path / "args.txt"
     env_out = tmp_path / "env.txt"
     env = {

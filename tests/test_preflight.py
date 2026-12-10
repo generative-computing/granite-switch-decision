@@ -23,8 +23,8 @@ def _checkpoint(tmp_path: Path, **config) -> Path:
     return model_dir
 
 
-def _cache_model(cache: Path, model_id: str, with_config: bool = True) -> None:
-    snap = cache / f"models--{model_id.replace('/', '--')}" / "snapshots" / "abc123"
+def _cache_model(cache: Path, model_id: str, with_config: bool = True, revision: str = "abc123") -> None:
+    snap = cache / f"models--{model_id.replace('/', '--')}" / "snapshots" / revision
     snap.mkdir(parents=True)
     if with_config:
         (snap / "config.json").write_text("{}")
@@ -44,12 +44,12 @@ def test_speech_input_disabled_needs_nothing(tmp_path):
 
 
 def test_online_will_download_so_nothing_is_missing(tmp_path):
-    model_dir = _checkpoint(tmp_path, asr_enabled=True, asr_model_id=None)
+    model_dir = _checkpoint(tmp_path, asr_enabled=True, asr_model_id=DEFAULT)
     assert preflight.missing_asr_model(model_dir, {"HF_HUB_CACHE": str(tmp_path / "cache")}) is None
 
 
 def test_offline_with_default_model_missing_names_the_default(tmp_path):
-    model_dir = _checkpoint(tmp_path, asr_enabled=True, asr_model_id=None)
+    model_dir = _checkpoint(tmp_path, asr_enabled=True, asr_model_id=DEFAULT)
     assert preflight.missing_asr_model(model_dir, _offline(tmp_path / "cache")) == DEFAULT
 
 
@@ -61,15 +61,39 @@ def test_offline_with_named_model_missing_names_that_model(tmp_path):
 def test_offline_with_model_cached_passes(tmp_path):
     cache = tmp_path / "cache"
     _cache_model(cache, DEFAULT)
-    model_dir = _checkpoint(tmp_path, asr_enabled=True, asr_model_id=None)
+    model_dir = _checkpoint(tmp_path, asr_enabled=True, asr_model_id=DEFAULT)
     assert preflight.missing_asr_model(model_dir, _offline(cache)) is None
 
 
 def test_cache_entry_without_a_snapshot_config_counts_as_missing(tmp_path):
     cache = tmp_path / "cache"
     _cache_model(cache, DEFAULT, with_config=False)
-    model_dir = _checkpoint(tmp_path, asr_enabled=True, asr_model_id=None)
+    model_dir = _checkpoint(tmp_path, asr_enabled=True, asr_model_id=DEFAULT)
     assert preflight.missing_asr_model(model_dir, _offline(cache)) == DEFAULT
+
+
+def test_a_pinned_revision_needs_its_own_snapshot(tmp_path):
+    """granite-switch's composer writes asr_model_revision; main's snapshot is not that revision."""
+    cache = tmp_path / "cache"
+    _cache_model(cache, DEFAULT, revision="aaa111")
+    model_dir = _checkpoint(tmp_path, asr_enabled=True, asr_model_id=DEFAULT, asr_model_revision="bbb222")
+    assert preflight.missing_asr_model(model_dir, _offline(cache)) == DEFAULT
+    _cache_model(cache, DEFAULT, revision="bbb222")
+    assert preflight.missing_asr_model(model_dir, _offline(cache)) is None
+
+
+def test_a_null_asr_model_id_is_refused_like_the_pinned_granite_switch(tmp_path, monkeypatch, capsys):
+    model_dir = _checkpoint(tmp_path, asr_enabled=True, asr_model_id=None)
+    assert "no asr_model_id" in preflight.asr_config_problem(model_dir)
+    monkeypatch.setenv("DECISION_PREFLIGHT_AUDIO_MODULES", "")
+    assert preflight.main([str(model_dir)]) == 1
+    assert "no longer falls back" in capsys.readouterr().err
+
+
+def test_a_bundled_speech_model_needs_no_id_or_cache(tmp_path):
+    model_dir = _checkpoint(tmp_path, asr_enabled=True, asr_model_id=None, asr_bundled_path="asr")
+    assert preflight.asr_config_problem(model_dir) is None
+    assert preflight.missing_asr_model(model_dir, _offline(tmp_path / "cache")) is None
 
 
 def test_local_path_model_passes(tmp_path):
@@ -80,7 +104,7 @@ def test_local_path_model_passes(tmp_path):
 
 
 def test_transformers_offline_also_counts_as_offline(tmp_path):
-    model_dir = _checkpoint(tmp_path, asr_enabled=True, asr_model_id=None)
+    model_dir = _checkpoint(tmp_path, asr_enabled=True, asr_model_id=DEFAULT)
     env = {"TRANSFORMERS_OFFLINE": "true", "HF_HUB_CACHE": str(tmp_path / "cache")}
     assert preflight.missing_asr_model(model_dir, env) == DEFAULT
 
@@ -98,7 +122,7 @@ def test_hub_cache_dir_follows_huggingface_hub_precedence(env, expected):
 
 
 def test_main_exits_1_and_says_what_to_do(tmp_path, monkeypatch, capsys):
-    model_dir = _checkpoint(tmp_path, asr_enabled=True, asr_model_id=None)
+    model_dir = _checkpoint(tmp_path, asr_enabled=True, asr_model_id=DEFAULT)
     monkeypatch.setenv("DECISION_PREFLIGHT_AUDIO_MODULES", "")  # this test is about the speech model
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "cache"))
@@ -131,7 +155,7 @@ def test_audio_modules_are_not_checked_without_a_local_config(tmp_path, monkeypa
 
 
 def test_main_exits_1_and_names_the_missing_audio_libraries(tmp_path, monkeypatch, capsys):
-    model_dir = _checkpoint(tmp_path, asr_enabled=True, asr_model_id=None)
+    model_dir = _checkpoint(tmp_path, asr_enabled=True, asr_model_id=DEFAULT)
     cache = tmp_path / "cache"
     _cache_model(cache, DEFAULT)  # the speech model is fine; only the libraries are missing
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
