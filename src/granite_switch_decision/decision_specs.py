@@ -5,7 +5,10 @@ A Granite Switch checkpoint can publish how its decision adapter is asked a ques
 turns, the option lines, the labels, the question types it answers and, for a
 header-triggered adapter, no invocation marker at all. This module renders from that spec with
 `granite_switch.decision_spec`, the code granite-switch's own `/v1/systemone` strategy
-(`granite_switch.vllm.structured_decisions`) uses, so both routes build the same prompt tokens.
+(`granite_switch.vllm.structured_decisions`) uses, and mirrors what that strategy and vLLM 0.32's
+question parsing do around it (option shapes and limits, adapter selection, request-level
+instructions, thinking off, the per-request activation and tail checks), so for a request the
+official route accepts, both build the same prompt tokens and read the same labels.
 
 A checkpoint without `decision_specs` (the published granite-switch-4.1-8b) does not come
 here: `renderer.py` and its environment settings apply, unchanged.
@@ -17,13 +20,22 @@ predates it still serves the legacy path.
 from __future__ import annotations
 
 import importlib
+import string
+from collections.abc import Sequence
 from types import ModuleType
-from typing import Any
+from typing import Any, NamedTuple
+
+# vLLM 0.32's per-type label sets (question_types.py): a choice is A..Z, a noul two, a score 0..9.
+_CHOICE_CAP = len(string.ascii_uppercase)
+_NOUL_CAP = 2
+_SCORE_CAP = len(string.digits)
+_MAX_QUESTIONS = 64
+# The caller kwargs a read accepts (granite-switch's `_CALLER_KWARGS`).
+_CALLER_KWARGS = frozenset({"adapter_name", "enable_thinking"})
 
 
 class QuestionError(ValueError):
-    """The checkpoint's spec cannot render this question (too many options, or a question type
-    the adapter does not answer). The routes answer HTTP 400."""
+    """The request or the checkpoint's spec cannot serve this question. The routes answer HTTP 400."""
 
 
 def _decision_spec_module() -> ModuleType:
@@ -54,77 +66,167 @@ def load_decision_specs(hf_config: Any) -> tuple[str | None, dict[str, dict[str,
         raise RuntimeError(f"this checkpoint's decision_specs are invalid: {e}") from e
 
 
+def _prompt_tail(tok: Any, prompt_ids: Sequence[int]) -> list[int]:
+    """The prompt's ids after its last added token (vLLM's `prompt_tail`)."""
+    added = set(tok.get_added_vocab().values())
+    start = max((i + 1 for i, t in enumerate(prompt_ids) if t in added), default=0)
+    return list(prompt_ids[start:])
+
+
+class ParsedQuestion(NamedTuple):
+    """A question as vLLM 0.32's `build_question` hands it to a strategy: option names in vLLM's order
+    (noul is yes, then no) with descriptions as `str()` text or None, and the instructions as text."""
+
+    qid: str
+    qtype: str
+    instructions: str
+    options: list[tuple[str, str | None]]
+
+
+class _Adapter(NamedTuple):
+    spec: dict[str, Any]
+    pool: list[tuple[str, int]]
+    tail: list[int]
+    control_id: int
+
+
 class SpecRenderer:
-    """Renders questions for one decision adapter from its spec. Not interchangeable with the
-    legacy renderer callable: a spec needs the question's type and option names."""
+    """Renders questions for a checkpoint's decision adapters from their specs. Not interchangeable
+    with the legacy renderer callable: a spec needs the question's type and option names."""
+
+    max_questions = _MAX_QUESTIONS
 
     def __init__(
         self,
-        ds: ModuleType,
-        adapter_name: str,
-        spec: dict[str, Any],
-        pool: list[tuple[str, int]],
-        specials: list[str],
-    ) -> None:
-        self._ds = ds
-        self.adapter_name = adapter_name
-        self._spec = spec
-        self._pool = pool
-        self._specials = specials
-
-    @classmethod
-    def build(
-        cls,
         tok: Any,
-        adapter_name: str,
+        default_adapter: str,
         specs: dict[str, dict[str, Any]],
         *,
         chat_template: str | None = None,
-    ) -> SpecRenderer:
-        """Check the spec against the served tokenizer and chat template and prepare it for reads.
-        Raises RuntimeError when a probe question would not activate the adapter exactly once."""
+        template_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        """Check every spec against the served tokenizer, chat template and default template kwargs, as
+        granite-switch's strategy does at startup. Raises RuntimeError if a probe question would not
+        activate its adapter exactly once, or a label is not one token."""
         ds = _decision_spec_module()
-        spec = specs[adapter_name]
-        try:
-            ds.check_activation(tok, adapter_name, spec, chat_template=chat_template)
-            pool = ds.build_label_pool(tok, spec["labels"])
-        except ds.DecisionSpecError as e:
-            raise RuntimeError(f"decision adapter {adapter_name!r}: {e}") from e
-        return cls(ds, adapter_name, spec, pool, ds.special_strings(tok, specs))
+        self._ds = ds
+        self._tok = tok
+        self._chat_template = chat_template
+        self._template_kwargs = dict(template_kwargs or {})
+        self.default_adapter = default_adapter
+        self.specs = specs
+        self.specials = ds.special_strings(tok, specs)
+        self._adapters: dict[str, _Adapter] = {}
+        for name, spec in specs.items():
+            try:
+                probe_ids = ds.check_activation(
+                    tok, name, spec, chat_template=chat_template, template_kwargs=self._template_kwargs
+                )
+                self._adapters[name] = _Adapter(
+                    spec,
+                    ds.build_label_pool(tok, spec["labels"]),
+                    _prompt_tail(tok, probe_ids),
+                    ds.control_token_id(tok, name),
+                )
+            except ds.DecisionSpecError as e:
+                raise RuntimeError(f"decision adapter {name!r}: {e}") from e
+        widest = max((len(a.pool) for a in self._adapters.values()), default=0)
+        self.max_options = min(widest or _CHOICE_CAP, _CHOICE_CAP)
 
-    def _description(self, value: Any) -> str | None:
-        """An option's description as text; None when it has none, so the spec's fallback text applies."""
-        return None if value in (None, "") else self._ds.text_of(value)
+    def select_adapter(self, chat_template_kwargs: dict[str, Any] | None) -> str:
+        """The decision adapter a request reads with, by the official strategy's rules."""
+        kwargs = chat_template_kwargs or {}
+        unknown = sorted(set(kwargs) - _CALLER_KWARGS)
+        if unknown:
+            raise QuestionError(
+                f"chat_template_kwargs {unknown} are not supported; a decision read takes only "
+                f"{sorted(_CALLER_KWARGS)}"
+            )
+        if kwargs.get("enable_thinking"):
+            raise QuestionError("a read is the reply's first token, so thinking must be off")
+        name = kwargs.get("adapter_name") or self.default_adapter
+        if name not in self.specs:
+            raise QuestionError(
+                f"adapter_name {name!r} is not a decision adapter of this checkpoint; "
+                f"decision adapters: {sorted(self.specs)}"
+            )
+        return name
 
-    def render(
-        self, qtype: str, state: Any, instructions: Any, criteria: Any
-    ) -> tuple[list[dict[str, str]], list[int]]:
-        """Messages for one question and its label token ids in the caller's option order:
-        choice keys, noul (false, true), score levels. `label_ids[i]` answers option `i`."""
+    def parse_question(self, qid: str, qtype: str, instructions: Any, criteria: Any) -> ParsedQuestion:
+        """vLLM 0.32's `build_question`: options, limits and instructions text, with its errors.
+        Descriptions and instructions that are objects or arrays become Python `str()` text, as vLLM
+        does (see the README's differences from /v1/systemone)."""
+        if not qid:
+            raise QuestionError("question ids must be non-empty")
         options: list[tuple[str, str | None]]
         if qtype == "choice":
-            options = [(str(name), self._description(description)) for name, description in criteria.items()]
+            if not isinstance(criteria, dict) or not criteria:
+                raise QuestionError(
+                    f"question {qid!r}: choice criteria must map option names to a description or null"
+                )
+            options = [(str(name), None if desc is None else str(desc)) for name, desc in criteria.items()]
+            cap = _CHOICE_CAP
         elif qtype == "noul":
-            crit = criteria if isinstance(criteria, dict) else {}
-            # vLLM names a noul question's options yes and no; the spec's order and fallback text key on those.
-            options = [("no", self._description(crit.get("false"))), ("yes", self._description(crit.get("true")))]
+            if criteria is not None and (not isinstance(criteria, dict) or not criteria.keys() <= {"true", "false"}):
+                raise QuestionError(f"question {qid!r}: noul criteria must be an object with true and false")
+            crit = criteria or {}
+            true, false = crit.get("true"), crit.get("false")
+            options = [("yes", None if true is None else str(true)), ("no", None if false is None else str(false))]
+            cap = _NOUL_CAP
         else:
-            # vLLM's score options are the level texts themselves, with no description.
-            options = [(self._ds.text_of(level), None) for level in criteria]
+            if not isinstance(criteria, list) or len(criteria) < 2:
+                raise QuestionError(f"question {qid!r}: score criteria must be an ordered list of levels")
+            options = [(str(level), None) for level in criteria]
+            cap = _SCORE_CAP
+        names = [name for name, _ in options]
+        if len(set(names)) != len(names):
+            raise QuestionError(f"question {qid!r}: duplicate option names")
+        limit = min(self.max_options, cap)
+        if len(options) > limit:
+            raise QuestionError(f"question {qid!r}: at most {limit} options for this model")
+        if not isinstance(instructions, str):
+            instructions = "" if instructions is None else str(instructions)
+        return ParsedQuestion(qid, qtype, instructions, options)
+
+    def render_state(self, state: Any) -> str:
+        return "" if state in ("", None, {}, []) else self._ds.text_of(state)
+
+    def render(
+        self, adapter: str, question: ParsedQuestion, state: Any, request_instructions: str | None = None
+    ) -> tuple[list[dict[str, str]], list[int]]:
+        """Messages for one question, and the label token id of each option in `question.options` order.
+        Re-checks, as the official strategy does for every read, that the rendered prompt carries the
+        adapter's control token exactly once and ends as the startup probe did."""
+        ds, a = self._ds, self._adapters[adapter]
         try:
-            messages, order = self._ds.render_question(
-                self._spec,
-                qtype=qtype,
-                state="" if state in ("", None, {}, []) else self._ds.text_of(state),
-                instructions=self._ds.text_of(instructions),
-                options=options,
-                labels=[label for label, _ in self._pool],
-                specials=self._specials,
-                request_instructions=None,
+            messages, order = ds.render_question(
+                a.spec,
+                qtype=question.qtype,
+                state=self.render_state(state),
+                instructions=ds.text_of(question.instructions),
+                options=question.options,
+                labels=[label for label, _ in a.pool],
+                specials=self.specials,
+                request_instructions=ds.text_of(request_instructions) or None,
             )
-        except self._ds.DecisionSpecError as e:
-            raise QuestionError(str(e)) from e
-        label_ids = [0] * len(options)
+        except ds.DecisionSpecError as e:
+            raise QuestionError(f"question {question.qid!r}: {e}") from e
+        text = self._tok.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+            **{**self._template_kwargs, "adapter_name": adapter, "enable_thinking": False},
+            **({} if self._chat_template is None else {"chat_template": self._chat_template}),
+        )
+        ids = self._tok(text, add_special_tokens=False)["input_ids"]
+        if ids.count(a.control_id) != 1:
+            raise QuestionError(
+                f"question {question.qid!r} rendered with {ids.count(a.control_id)} <|{adapter}|> "
+                "control tokens, not one; the read would not be the adapter's"
+            )
+        if ids[len(ids) - len(a.tail) :] != a.tail:
+            raise QuestionError("these chat options end the prompt differently, so the labels' tokens are unknown")
+        label_ids = [0] * len(question.options)
         for slot, option in enumerate(order):
-            label_ids[option] = self._pool[slot][1]
+            label_ids[option] = a.pool[slot][1]
         return messages, label_ids
