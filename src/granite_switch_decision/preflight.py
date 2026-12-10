@@ -26,8 +26,10 @@ AUDIO_MODULES = ("av", "scipy", "soundfile", "soxr")
 # Test hook: a comma-separated list of the modules to treat as installed (an empty value checks nothing).
 _AUDIO_MODULES_ENV = "DECISION_PREFLIGHT_AUDIO_MODULES"
 
-# granite-switch 0.1.1's DEFAULT_ASR_MODEL_ID (granite_switch/vllm/audio/asr.py), used when the
-# checkpoint's `asr_model_id` is null. tests/test_preflight.py compares it with the installed copy.
+# granite-switch's DEFAULT_ASR_MODEL_ID (0.1.1: granite_switch/vllm/audio/asr.py; later:
+# granite_switch/config.py), used when the checkpoint's `asr_model_id` is null. Later granite-switch
+# no longer falls back to it at serve time (it rejects a null `asr_model_id`). tests/test_preflight.py
+# compares it with the installed copy.
 DEFAULT_ASR_MODEL_ID = "ibm-granite/granite-speech-5.0-470m-turboctc"
 
 _TRUE = {"1", "ON", "YES", "TRUE"}

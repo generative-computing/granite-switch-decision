@@ -14,19 +14,21 @@
 FROM vllm/vllm-openai:v0.30.0
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-ARG GRANITE_SWITCH_VERSION=0.1.1
 ARG WITH_ASR=0
 
-# granite-switch is pinned to a PyPI release so the image does not drift with upstream;
-# transformers is pinned to 5.17.0. The [audio] extra (av, scipy, soundfile,
+# granite-switch is pinned so the image does not drift with upstream: requirements-granite-switch.txt
+# holds the one requirement line, currently a commit of granite-switch's main (decision_spec is not in
+# a PyPI release yet; switching back to a release is that file's one line). transformers is pinned to
+# 5.17.0. The [audio] extra (av, scipy, soundfile,
 # soxr) is in every build: without it audio requests fail with HTTP 500 while /health and
 # decisions look fine. The constraint file keeps the base image's vLLM, torch and
 # torchcodec as they are.
+COPY requirements-granite-switch.txt /tmp/requirements-granite-switch.txt
 RUN python3 -m pip list --format=freeze | grep -i -E "^(vllm|torch|torchaudio|torchcodec|torchvision|flashinfer-python)==" > /tmp/keep.txt \
     && uv pip install --system --constraint /tmp/keep.txt \
-        "granite-switch[audio]==${GRANITE_SWITCH_VERSION}" \
+        -r /tmp/requirements-granite-switch.txt \
         "transformers==5.17.0" \
-    && python3 -c "import granite_switch.vllm, vllm, transformers, torch, av, scipy, soundfile, soxr; print(vllm.__version__, transformers.__version__, torch.__version__)"
+    && python3 -c "import granite_switch.vllm, granite_switch.decision_spec, vllm, transformers, torch, av, scipy, soundfile, soxr; print(vllm.__version__, transformers.__version__, torch.__version__)"
 
 # The speech model the checkpoint's config names, baked in as a Hub cache at the tested
 # commit (without the repo's unused .py files). The server runs with the Hub offline, so a
