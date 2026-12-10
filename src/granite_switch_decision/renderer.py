@@ -8,6 +8,11 @@
 answered by the next token, read as a softmax over the labels' logits. This matches the
 layout on the model card. `DECISION_INVOCATION_MARKER` has no default: if the marker is
 wrong, the chat template activates the adapter in a different place without raising.
+
+This is the renderer for checkpoints without `decision_specs` (the published
+granite-switch-4.1-8b). A checkpoint that publishes them is rendered by `decision_specs.py`.
+Deprecated with the plugin: use granite-switch's own `/v1/systemone` route unless you need
+`/v1/decisions` or a vLLM older than 0.32.
 """
 
 from __future__ import annotations
