@@ -8,10 +8,10 @@ logprobs (`logprob_token_ids`, chunked above vLLM's 128-id cap). The adapter-spe
 prompt is built from the checkpoint's own `decision_specs` when it publishes them (see
 `decision_specs.py`), else by the renderer named in `DECISION_RENDERER`.
 
-Deprecated: Granite Switch now has its own `/v1/systemone` route
-(`granite_switch.vllm.structured_decisions`, vLLM 0.32). Use that unless you need
-`/v1/decisions`, or a vLLM older than 0.32. This plugin is still fixed and tested for those
-cases.
+Mostly superseded: Granite Switch now has its own `/v1/systemone` route
+(`granite_switch.vllm.structured_decisions`, vLLM 0.32). Use that unless you need `/v1/decisions`,
+`choice` questions with more than 26 options, or a vLLM older than 0.32. This plugin is still fixed
+and tested for those cases.
 """
 
 from __future__ import annotations
