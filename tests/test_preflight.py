@@ -128,6 +128,50 @@ def test_the_fallback_model_is_checked_in_the_offline_cache_at_the_baked_revisio
     assert preflight.missing_asr_model(model_dir, _offline(cache)) is None
 
 
+@pytest.mark.parametrize(
+    ("user", "expected"),
+    [
+        ('{"asr_model_id": "acme/speech-1"}', {"asr_model_id": "acme/speech-1"}),
+        (
+            '{"asr_model_id": "acme/speech-1", "asr_model_revision": "r1"}',
+            {"asr_model_id": "acme/speech-1", "asr_model_revision": "r1"},
+        ),
+        ("", {"asr_model_id": DEFAULT, "asr_model_revision": BAKED_REVISION}),
+    ],
+    ids=["caller-id-only", "caller-id-and-revision", "no-caller-id"],
+)
+def test_a_callers_asr_model_id_is_never_paired_with_the_baked_revision(tmp_path, user, expected):
+    model_dir = _checkpoint(tmp_path, asr_enabled=True, asr_model_id=None, asr_model_revision=None)
+    merged = preflight.merged_overrides(model_dir, speech_input=True, user=user, env={})
+    assert merged == expected
+
+
+def test_preflight_checks_the_model_and_revision_that_will_be_used(tmp_path):
+    cache = tmp_path / "cache"
+    _cache_model(cache, DEFAULT, revision=BAKED_REVISION)  # the baked model is there, the caller's is not
+    model_dir = _checkpoint(tmp_path, asr_enabled=True, asr_model_id=None, asr_model_revision=None)
+    env = _offline(cache)
+    assert preflight.missing_asr_model(model_dir, env) is None
+    assert preflight.missing_asr_model(model_dir, env, '{"asr_model_id": "acme/speech-1"}') == "acme/speech-1"
+    _cache_model(cache, "acme/speech-1", revision="r1")
+    # Their id with no revision loads main, which any cached snapshot serves.
+    assert preflight.missing_asr_model(model_dir, env, '{"asr_model_id": "acme/speech-1"}') is None
+    both = '{"asr_model_id": "acme/speech-1", "asr_model_revision": "r2"}'
+    assert preflight.missing_asr_model(model_dir, env, both) == "acme/speech-1"
+
+
+def test_main_takes_the_callers_overrides_into_the_check(tmp_path, monkeypatch, capsys):
+    cache = tmp_path / "cache"
+    _cache_model(cache, DEFAULT, revision=BAKED_REVISION)
+    model_dir = _checkpoint(tmp_path, asr_enabled=True, asr_model_id=None, asr_model_revision=None)
+    monkeypatch.setenv("DECISION_PREFLIGHT_AUDIO_MODULES", "")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("HF_HUB_CACHE", str(cache))
+    assert preflight.main([str(model_dir), '{"asr_model_id": "acme/speech-1"}']) == 1
+    assert "acme/speech-1" in capsys.readouterr().err
+    assert preflight.main([str(model_dir), "not json"]) == 2
+
+
 def test_main_passes_a_published_style_checkpoint_against_the_baked_cache(tmp_path, monkeypatch, capsys):
     cache = tmp_path / "cache"
     _cache_model(cache, DEFAULT, revision=BAKED_REVISION)
