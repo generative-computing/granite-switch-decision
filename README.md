@@ -1,8 +1,11 @@
 # granite-switch-decision
 
-> **Deprecated.** Granite Switch now has its own `/v1/systemone` route
-> (`granite_switch.vllm.structured_decisions`, vLLM 0.32). Use that unless you need `/v1/decisions`, or a
-> vLLM older than 0.32. This plugin is still fixed and tested for those cases.
+> **Mostly superseded.** Granite Switch now has its own `/v1/systemone` route
+> (`granite_switch.vllm.structured_decisions`, vLLM 0.32). Use that unless you need one of the two things
+> this plugin still adds: the OpenAI-style `/v1/decisions` route, and `choice` questions with more than
+> 26 options (vLLM 0.32 caps them at 26; this plugin serves as many as the checkpoint's label list
+> allows, up to 255). It also runs on vLLM older than 0.32. This plugin is still fixed and tested for
+> those cases.
 
 Decision APIs for [Granite Switch](https://github.com/generative-computing/granite-switch)
 ([`granite-switch-4.1-8b`](https://huggingface.co/ibm-granite/granite-switch-4.1-8b) and
