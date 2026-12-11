@@ -26,9 +26,16 @@ AUDIO_MODULES = ("av", "scipy", "soundfile", "soxr")
 # Test hook: a comma-separated list of the modules to treat as installed (an empty value checks nothing).
 _AUDIO_MODULES_ENV = "DECISION_PREFLIGHT_AUDIO_MODULES"
 
-# granite-switch 0.1.1's DEFAULT_ASR_MODEL_ID (granite_switch/vllm/audio/asr.py), used when the
-# checkpoint's `asr_model_id` is null. tests/test_preflight.py compares it with the installed copy.
+# granite-switch's DEFAULT_ASR_MODEL_ID (0.1.1: granite_switch/vllm/audio/asr.py; later:
+# granite_switch/config.py). granite-switch 0.1.1 loaded it when a checkpoint's `asr_model_id` was null, which
+# the published 4.1 checkpoints are; the pinned commit refuses a null id. `asr_overrides` restores the
+# 0.1.1 behaviour by naming this model, at DEFAULT_ASR_REVISION, which is the revision the `-asr` image bakes
+# (Dockerfile ASR_REVISION). tests/test_preflight.py compares both with the Dockerfile and the installed copy.
 DEFAULT_ASR_MODEL_ID = "ibm-granite/granite-speech-5.0-470m-turboctc"
+DEFAULT_ASR_REVISION = "1dd23f46f6d4e6eae2531982ba2e33220086dd97"
+# The image sets these from its ASR_MODEL and ASR_REVISION build arguments.
+_ASR_MODEL_ENV = "DECISION_DEFAULT_ASR_MODEL"
+_ASR_REVISION_ENV = "DECISION_DEFAULT_ASR_REVISION"
 
 _TRUE = {"1", "ON", "YES", "TRUE"}
 
@@ -47,23 +54,75 @@ def hub_cache_dir(env: Mapping[str, str]) -> Path:
     return home / "hub"
 
 
-def _cached(model_id: str, cache: Path) -> bool:
+def _cached(model_id: str, cache: Path, revision: str | None = None) -> bool:
     if Path(model_id).is_dir():  # a local path, as `asr_model_id` may be
         return True
     snapshots = cache / f"models--{model_id.replace('/', '--')}" / "snapshots"
-    return snapshots.is_dir() and any((snap / "config.json").is_file() for snap in snapshots.iterdir())
+    if not snapshots.is_dir():
+        return False
+    if revision:  # a pinned revision needs its own snapshot; no revision loads main
+        return (snapshots / revision / "config.json").is_file()
+    return any((snap / "config.json").is_file() for snap in snapshots.iterdir())
 
 
-def missing_asr_model(model_dir: Path, env: Mapping[str, str]) -> str | None:
-    """The speech model the checkpoint needs but the offline cache lacks, or None."""
+def _config(model_dir: Path) -> dict:
+    config_path = model_dir / "config.json"
+    return json.loads(config_path.read_text()) if config_path.is_file() else {}
+
+
+def _user_overrides(user: str) -> dict:
+    if not user.strip():
+        return {}
+    extra = json.loads(user)
+    if not isinstance(extra, dict):
+        raise ValueError(f"--hf-overrides must be a JSON object, not {user!r}")
+    return extra
+
+
+def asr_overrides(model_dir: Path, env: Mapping[str, str], user: str = "") -> dict[str, str]:
+    """The `--hf-overrides` that give a null `asr_model_id` the speech model granite-switch 0.1.1 fell back
+    to, or {}. Only for a checkpoint with speech input that names no model and bundles none; one that names
+    its own `asr_model_id`, in its config or in the caller's `user` overrides JSON, is left alone: the fallback
+    model and revision are never paired with a model the caller chose."""
+    config = _config(model_dir)
+    if not config.get("asr_enabled") or config.get("asr_bundled_path") or config.get("asr_model_id"):
+        return {}
+    if _user_overrides(user).get("asr_model_id"):
+        return {}
+    return {
+        "asr_model_id": env.get(_ASR_MODEL_ENV) or DEFAULT_ASR_MODEL_ID,
+        "asr_model_revision": env.get(_ASR_REVISION_ENV) or DEFAULT_ASR_REVISION,
+    }
+
+
+def merged_overrides(model_dir: Path, *, speech_input: bool, user: str, env: Mapping[str, str]) -> dict:
+    """Every `--hf-overrides` key serve.sh sets, merged with the caller's own `--hf-overrides` JSON, whose
+    values win: speech off, or the speech-model fallback."""
+    merged: dict = {"asr_enabled": False} if not speech_input else asr_overrides(model_dir, env, user)
+    merged.update(_user_overrides(user))
+    return merged
+
+
+def missing_asr_model(model_dir: Path, env: Mapping[str, str], user: str = "") -> str | None:
+    """The speech model the checkpoint needs but the offline cache lacks, or None. Checks the model and
+    revision that will be used: the checkpoint's config with the fallback and the caller's `user`
+    `--hf-overrides` JSON applied."""
     config_path = model_dir / "config.json"
     if not config_path.is_file():
         return None  # not a local checkpoint directory; vLLM reports that itself
     config = json.loads(config_path.read_text())
     if not config.get("asr_enabled") or not _offline(env):
         return None  # speech input off, or online so the model downloads on first use
-    model_id = config.get("asr_model_id") or DEFAULT_ASR_MODEL_ID
-    return None if _cached(model_id, hub_cache_dir(env)) else model_id
+    if config.get("asr_bundled_path"):
+        return None  # the speech model is bundled inside the checkpoint
+    effective = {**config, **merged_overrides(model_dir, speech_input=True, user=user, env=env)}
+    if not effective.get("asr_enabled") or effective.get("asr_bundled_path"):
+        return None  # the caller switched speech off, or bundled the model
+    model_id = effective.get("asr_model_id")
+    if not model_id:
+        return None
+    revision = effective.get("asr_model_revision")
+    return None if _cached(model_id, hub_cache_dir(env), revision) else model_id
 
 
 def missing_audio_modules(model_dir: Path) -> list[str]:
@@ -78,8 +137,32 @@ def missing_audio_modules(model_dir: Path) -> list[str]:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 1:
-        print("usage: python3 -m granite_switch_decision.preflight MODEL_DIR", file=sys.stderr)
+    if argv[:1] == ["--hf-overrides"]:
+        # serve.sh: print the merged --hf-overrides JSON for MODEL_DIR (nothing if there is none).
+        if len(argv) != 4 or argv[2] not in ("0", "1"):
+            print(
+                "usage: python3 -m granite_switch_decision.preflight --hf-overrides MODEL_DIR 0|1 USER_JSON",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            merged = merged_overrides(Path(argv[1]), speech_input=argv[2] == "1", user=argv[3], env=os.environ)
+        except ValueError as e:  # includes json.JSONDecodeError
+            print(f"granite-switch-decision: invalid --hf-overrides: {e}", file=sys.stderr)
+            return 2
+        if merged:
+            print(json.dumps(merged))
+        return 0
+    if len(argv) not in (1, 2):
+        print(
+            "usage: python3 -m granite_switch_decision.preflight MODEL_DIR [USER_HF_OVERRIDES_JSON]", file=sys.stderr
+        )
+        return 2
+    user = argv[1] if len(argv) == 2 else ""
+    try:
+        _user_overrides(user)
+    except ValueError as e:  # includes json.JSONDecodeError
+        print(f"granite-switch-decision: invalid --hf-overrides: {e}", file=sys.stderr)
         return 2
     modules = missing_audio_modules(Path(argv[0]))
     if modules:
@@ -93,14 +176,15 @@ def main(argv: list[str]) -> int:
             file=sys.stderr,
         )
         return 1
-    model_id = missing_asr_model(Path(argv[0]), os.environ)
+    model_id = missing_asr_model(Path(argv[0]), os.environ, user)
     if model_id is None:
         return 0
     print(
         f"granite-switch-decision: this checkpoint enables speech input (asr_enabled in config.json) and needs\n"
         f'the speech model "{model_id}", but the Hub is offline and it is not in the cache at\n'
         f"{hub_cache_dir(os.environ)}. Do one of:\n"
-        "  - use an image built with --build-arg WITH_ASR=1, which bakes the model in\n"
+        "  - use an image built with --build-arg WITH_ASR=1, which bakes the model in (if the config pins\n"
+        "    asr_model_revision, build with --build-arg ASR_REVISION=<that revision>)\n"
         "  - leave speech input off (DECISION_SPEECH_INPUT unset or 0), which decisions do not need\n"
         "  - mount a cache that holds it and point HF_HUB_CACHE at that directory\n"
         "  - set HF_HUB_OFFLINE=0 so the model can be downloaded at startup",

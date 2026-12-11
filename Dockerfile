@@ -14,19 +14,21 @@
 FROM vllm/vllm-openai:v0.30.0
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-ARG GRANITE_SWITCH_VERSION=0.1.1
 ARG WITH_ASR=0
 
-# granite-switch is pinned to a PyPI release so the image does not drift with upstream;
-# transformers is pinned to 5.17.0. The [audio] extra (av, scipy, soundfile,
+# granite-switch is pinned so the image does not drift with upstream: requirements-granite-switch.txt
+# holds the one requirement line, currently a commit of granite-switch's main (decision_spec is not in
+# a PyPI release yet; switching back to a release is that file's one line). transformers is pinned to
+# 5.17.0. The [audio] extra (av, scipy, soundfile,
 # soxr) is in every build: without it audio requests fail with HTTP 500 while /health and
 # decisions look fine. The constraint file keeps the base image's vLLM, torch and
 # torchcodec as they are.
+COPY requirements-granite-switch.txt /tmp/requirements-granite-switch.txt
 RUN python3 -m pip list --format=freeze | grep -i -E "^(vllm|torch|torchaudio|torchcodec|torchvision|flashinfer-python)==" > /tmp/keep.txt \
     && uv pip install --system --constraint /tmp/keep.txt \
-        "granite-switch[audio]==${GRANITE_SWITCH_VERSION}" \
+        -r /tmp/requirements-granite-switch.txt \
         "transformers==5.17.0" \
-    && python3 -c "import granite_switch.vllm, vllm, transformers, torch, av, scipy, soundfile, soxr; print(vllm.__version__, transformers.__version__, torch.__version__)"
+    && python3 -c "import granite_switch.vllm, granite_switch.decision_spec, vllm, transformers, torch, av, scipy, soundfile, soxr; print(vllm.__version__, transformers.__version__, torch.__version__)"
 
 # The speech model the checkpoint's config names, baked in as a Hub cache at the tested
 # commit (without the repo's unused .py files). The server runs with the Hub offline, so a
@@ -34,6 +36,9 @@ RUN python3 -m pip list --format=freeze | grep -i -E "^(vllm|torch|torchaudio|to
 # does not create refs/main, which the offline lookup needs, so the next lines write it.
 ARG ASR_MODEL=ibm-granite/granite-speech-5.0-470m-turboctc
 ARG ASR_REVISION=1dd23f46f6d4e6eae2531982ba2e33220086dd97
+# serve.sh names this model and revision when speech input is on and a checkpoint's asr_model_id is null
+# (the published 4.1 checkpoints), as granite-switch 0.1.1 did on its own; the pinned one refuses a null id.
+ENV DECISION_DEFAULT_ASR_MODEL=${ASR_MODEL} DECISION_DEFAULT_ASR_REVISION=${ASR_REVISION}
 RUN if [ "$WITH_ASR" = "1" ]; then \
         hf download ${ASR_MODEL} --revision ${ASR_REVISION} --cache-dir /opt/hf-cache --exclude "*.py" > /dev/null \
         && mkdir -p /opt/hf-cache/models--${ASR_MODEL//\//--}/refs \
@@ -51,8 +56,10 @@ COPY serve.sh /usr/local/bin/serve.sh
 RUN chmod +x /usr/local/bin/serve.sh
 # Endpoint plugins load only when VLLM_PLUGINS names them, and setting it stops vLLM loading
 # any others, so register_granite_switch has to be listed too.
+# DECISION_ADAPTER_NAME is deliberately not set: a checkpoint with decision_specs names its own default
+# decision adapter, and a default here would override it. Without specs the plugin uses the checkpoint's only
+# adapter, else the one named "decision".
 ENV VLLM_PLUGINS=register_granite_switch,granite_switch_decision \
-    DECISION_ADAPTER_NAME=decision \
     DECISION_INVOCATION_MARKER="### DECISION"
 EXPOSE 8000
 ENTRYPOINT ["/usr/local/bin/serve.sh"]

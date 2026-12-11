@@ -1,5 +1,12 @@
 # granite-switch-decision
 
+> **Mostly superseded.** Granite Switch now has its own `/v1/systemone` route
+> (`granite_switch.vllm.structured_decisions`, vLLM 0.32). Use that unless you need one of the two things
+> this plugin still adds: the OpenAI-style `/v1/decisions` route, and `choice` questions with more than
+> 26 options (vLLM 0.32 caps them at 26; this plugin serves as many as the checkpoint's label list
+> allows, up to 255). It also runs on vLLM older than 0.32. This plugin is still fixed and tested for
+> those cases.
+
 Decision APIs for [Granite Switch](https://github.com/generative-computing/granite-switch)
 ([`granite-switch-4.1-8b`](https://huggingface.co/ibm-granite/granite-switch-4.1-8b) and
 [`-30b`](https://huggingface.co/ibm-granite/granite-switch-4.1-30b) on Hugging Face), as a vLLM
@@ -18,6 +25,14 @@ project makes the decision endpoints usable in the meantime (see [Upstream statu
 
 Each question is answered with one engine read of the adapter's single-token option labels, so
 callers do not need a prompt format, an invocation marker or a label scheme.
+
+How the prompt is built depends on the checkpoint. A checkpoint whose `config.json` has `decision_specs`
+(granite-switch's own decision-prompt layout) is rendered with granite-switch's `granite_switch.decision_spec`,
+the code its `/v1/systemone` route uses, so both routes build the same prompt tokens. The spec supplies the
+labels, the yes/no order and the option text, and a header-triggered adapter needs no invocation marker. A
+checkpoint without `decision_specs`, such as the published `granite-switch-4.1-8b`, keeps the renderer and the
+settings described below. This needs a granite-switch that has `granite_switch.decision_spec`; the image pins one
+(see [Build arguments](#build-arguments)).
 
 With the public Granite Switch checkpoints, results are comparable with those on their model cards.
 
@@ -56,8 +71,8 @@ docker run -d --name gss --gpus all --ipc=host -p 8000:8000 \
 Loading takes a few minutes; follow it with `docker logs -f gss`. `--ipc=host` is vLLM's usual
 setting for shared memory, and it matters most when you run with tensor parallelism.
 
-The image is built `FROM vllm/vllm-openai:v0.30.0` (Docker Hub), and adds `granite-switch[audio]==0.1.1`
-(the standard Switch plugin), `transformers==5.17.0` and this plugin. Both plugins are enabled for you. It
+The image is built `FROM vllm/vllm-openai:v0.30.0` (Docker Hub), and adds `granite-switch[audio]` at a pinned
+commit (the standard Switch plugin), `transformers==5.17.0` and this plugin. Both plugins are enabled for you. It
 has no Granite Switch weights in it: it reads the checkpoint from `/repository` (override with
 `MODEL_DIR`), so the same image serves the 8b and the 30b. The one exception is the `-asr` image, which
 also carries the speech model. We tested the 30b on two 80 GB GPUs; the
@@ -66,7 +81,8 @@ container uses every GPU it can see unless you set `TENSOR_PARALLEL_SIZE`.
 ### Existing vLLM environment
 
 You need Python 3.11 to 3.13 and PyTorch 2.11 or later (CUDA 13 builds are tested). **Use vLLM
-0.30.0**: it is the version the live tests ran on. granite-switch 0.1.1 accepts `vllm>=0.26,<0.31`.
+0.30.0**: it is the version the live tests ran on. granite-switch 0.1.1 accepts `vllm>=0.26,<0.31`; the commit the image pins
+accepts `vllm>=0.26,<0.33`.
 
 ```bash
 pip install "granite-switch[vllm]==0.1.1" "transformers>=5.16"
@@ -77,6 +93,10 @@ vllm serve ibm-granite/granite-switch-4.1-8b --served-model-name granite-switch 
     --dtype bfloat16 --attention-config.flash_attn_version=2 --enable-prompt-tokens-details \
     --hf-overrides '{"asr_enabled": false}'
 ```
+
+That install is for checkpoints without `decision_specs`. A checkpoint with them needs a granite-switch that has
+`granite_switch.decision_spec`, which no PyPI release has yet: install the commit named in
+`requirements-granite-switch.txt` instead (and the `vllm` extra).
 
 List both plugins in `VLLM_PLUGINS`. vLLM loads endpoint plugins only when they are named, and once
 the variable is set it loads nothing else, so leaving out `register_granite_switch` stops the Switch
@@ -191,6 +211,18 @@ include the libraries. If you run the plugin in your own environment, install `v
 it the server starts and passes `/health`, then answers every audio request with HTTP 500 "Please
 install vllm[audio]".
 
+The published 4.1 checkpoints enable speech input with a null `asr_model_id`. granite-switch 0.1.1 then used the
+speech model above, and the pinned granite-switch refuses a null id, so `serve.sh` names that model itself: with
+`DECISION_SPEECH_INPUT=1` and no `asr_model_id` (and no bundled model) it passes
+`--hf-overrides '{"asr_model_id": "ibm-granite/granite-speech-5.0-470m-turboctc", "asr_model_revision": "<ASR_REVISION>"}'`,
+the revision being the one the image bakes (the `ASR_REVISION` build argument), and the startup check looks for exactly
+that revision in the cache. A checkpoint that names its own `asr_model_id` is left alone, and one that pins
+`asr_model_revision` needs that exact revision in the offline cache, so build with
+`--build-arg ASR_REVISION=<revision>` when it differs from the baked one. If you pass your own `--hf-overrides` JSON
+after the image name, `serve.sh` merges it with its own keys and your values win. Outside `serve.sh`
+(plain `vllm serve`) a null `asr_model_id` with speech on fails at load; set `asr_model_id` in the checkpoint's
+`config.json` or in `--hf-overrides` yourself.
+
 The `-asr` image bakes in the multilingual release of the speech model; its model card lists the
 supported languages. To bake in the earlier English-only revision instead, pass
 `--build-arg ASR_REVISION=947f59af40db9791170a0628cf0f3f4812d720f1`.
@@ -211,19 +243,20 @@ name is passed on to `vllm serve`.
 | `STARTUP_MODE` | `default` | `fast` compiles less and captures CUDA graphs only for small batches; `eager` skips compilation and graphs entirely. See [Fast startup](#fast-startup-optional). |
 | `CUDA_GRAPH_SIZES` | vLLM's own set | Comma-separated batch sizes to capture CUDA graphs for, e.g. `1,2,4,8,16,32`. Overrides `fast` mode's set. |
 | `CACHE_DIR` | `/cache` | If writable, vLLM's compile cache and Triton's kernels are kept under it, so mounting a volume there persists them across restarts. Unwritable or unmounted, both stay ephemeral. |
-| `DECISION_ADAPTER_NAME` | `decision` (the plugin alone uses the checkpoint's only adapter, else `decision`) | Which adapter answers. Checked against the checkpoint at startup; an unknown name stops the server. |
-| `DECISION_INVOCATION_MARKER` | none (`### DECISION` in the image) | The text the adapter was trained to activate on. It is required. Startup checks that a probe prompt activates the adapter exactly once and stops if not, but it cannot tell a working marker from the one the adapter was trained on. |
+| `DECISION_ADAPTER_NAME` | unset (the checkpoint's only adapter, else `decision`) | Which adapter answers. Checked against the checkpoint at startup; an unknown name stops the server. The image does not set it. With `decision_specs` it must have a spec, and unset means the checkpoint's own `decision_adapter` (callers can also pick any decision adapter per request, as on granite-switch's route). |
+| `DECISION_INVOCATION_MARKER` | none (`### DECISION` in the image) | Checkpoints without `decision_specs` only; a checkpoint with them ignores it. The text the adapter was trained to activate on. It is required. Startup checks that a probe prompt activates the adapter exactly once and stops if not, but it cannot tell a working marker from the one the adapter was trained on. |
 | `DECISION_SPEECH_INPUT` | `0` | `1` keeps speech input; see [Speech input](#speech-input-optional). |
 | `DECISION_MAX_CONCURRENT_REQUESTS` | `0` (no cap) | Decision requests allowed in flight across both routes. Past the cap a request gets 503 at once, so a burst cannot queue ahead of chat. |
-| `DECISION_RENDERER` | `granite_switch_decision.renderer:render` | A `module:function` that builds the prompt and label ids, for an adapter trained differently. |
-| `DECISION_EXPERIMENTAL_SYSTEM_PROMPT` | `0` | Experimental, may be removed. `1` adds the trained decision-engine system prompt, as used for the model card's published score. It stops chat requests sharing the decision prefix cache. |
+| `DECISION_RENDERER` | `granite_switch_decision.renderer:render` | A `module:function` that builds the prompt and label ids, for an adapter trained differently. Checkpoints without `decision_specs` only: with them, setting it stops startup. |
+| `DECISION_EXPERIMENTAL_SYSTEM_PROMPT` | `0` | Checkpoints without `decision_specs` only: with them, setting it stops startup (the spec's own system prompt applies). Experimental, may be removed. `1` adds the trained decision-engine system prompt, as used for the model card's published score. It stops chat requests sharing the decision prefix cache. |
 
 Both routes share these settings; nothing is configured per route.
 
 ### Build arguments
 
-`GRANITE_SWITCH_VERSION` (default `0.1.1`) is the granite-switch release to install, with its `audio`
-extra. `WITH_ASR=1` bakes in the speech model. `ASR_MODEL` and `ASR_REVISION` name the Hub repository
+The granite-switch install is the one line in `requirements-granite-switch.txt`, with its `audio` extra. It
+is a commit of granite-switch's main for now, because `granite_switch.decision_spec` is not in a PyPI release
+yet; once one has it, replace the line with `granite-switch[audio]==<version>`. `WITH_ASR=1` bakes in the speech model. `ASR_MODEL` and `ASR_REVISION` name the Hub repository
 and the commit that is baked in. The default commit is pinned, so a rebuild does not change when the
 model repository moves. The checkpoint is never a build argument: you mount it when the container runs.
 
@@ -311,6 +344,34 @@ later. For a smaller memory footprint, use a smaller checkpoint.
 
 ## Behaviour and limits
 
+### Differences from granite-switch's own `/v1/systemone`
+
+For a checkpoint with `decision_specs`, a request that granite-switch's route accepts gets the same prompt
+tokens and reads the same labels here: option text and order, labels, the yes/no order, request-level
+`instructions` (as the spec's `request_instructions` allows), `chat_template_kwargs.adapter_name`, thinking
+off, the 64-question and option-count limits, and the per-read control-token and prompt-tail checks. The
+tests run granite-switch's strategy class next to the plugin to check it. What still differs, on purpose:
+
+- **Wire format.** The plugin validates jev's request schema, which is stricter than vLLM's: `model` is
+  required, unknown fields are refused, `images`, `audio`, `videos`, `joint` and a non-zero `priority` are
+  refused, and an option description must be a string, object, array or null (a number is a 422 here and
+  `str()`ed there). jev allows up to 255 choice options; with `decision_specs` the spec's label list
+  sets the cap (see the next item).
+- **Wide label lists.** A spec with `labels: letters` serves at most 26 options, as granite-switch's route does.
+  A spec that lists its labels explicitly (A..Z then AA, AB, ... for an adapter trained on that scheme) serves as
+  many options as it lists, up to 255. granite-switch's route stops at 26 only because vLLM 0.32's choice label
+  set is A..Z; nothing in vLLM 0.30, which this plugin serves, forces it. Reads of more than 128 labels run as
+  several requests over the same prompt, because vLLM caps `logprob_token_ids` at 128 ids per request; the
+  prefix cache serves the repeats (the same mechanism as the legacy path).
+- **Object text.** Option descriptions, score levels and a question's `instructions` that are objects or
+  arrays are written with Python's `str()` (`{'a': 1}`), as vLLM does, not as JSON. This looks like an upstream
+  granite-switch/vLLM wart (the state is JSON), and is kept so prompts stay identical. Without `decision_specs`
+  the plugin keeps writing JSON.
+- **Per-read check.** granite-switch counts control tokens in the prompt vLLM renders. The plugin sends messages
+  to `create_chat_completion`, so it checks a prompt it renders itself with the same template and kwargs.
+- **Wrapper.** The extra `usage` and `diagnostics` fields, the `/v1/decisions` route and the prefix-cache and
+  concurrency settings above exist only here.
+
 - **Prompt.** Two user turns: `State:\n<state>`, then `### DECISION` with the question and lettered
   options (A to Z, then AA, AB and so on past 26), read as a softmax over the label logits. Predicates
   render as "A: No / false" and "B: Yes / true". An option without a description is described by its
@@ -355,7 +416,7 @@ predictable. So a few requests that OpenAI's schema allows get a 400 that names 
 - images, in `input` or in a question's `instructions`
 - choices that would merge into one: two with the same value, or `"true"` and `true`
 
-The route never returns `refusal` answers, and `/v1/systemone` likewise refuses request-level `instructions`.
+The route never returns `refusal` answers. Without `decision_specs`, `/v1/systemone` likewise refuses request-level `instructions` and a caller `adapter_name`; with them the checkpoint's spec decides (`request_instructions: reject` refuses them).
 
 ## Upstream status
 

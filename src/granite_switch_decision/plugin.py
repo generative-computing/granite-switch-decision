@@ -5,7 +5,13 @@ Both routes validate their own wire format, translate to one internal question s
 answer through `openai_serving_chat.create_chat_completion`, the same engine call
 `/v1/chat/completions` uses. Each question is one exact read of its option labels'
 logprobs (`logprob_token_ids`, chunked above vLLM's 128-id cap). The adapter-specific
-prompt is built by the renderer named in `DECISION_RENDERER`.
+prompt is built from the checkpoint's own `decision_specs` when it publishes them (see
+`decision_specs.py`), else by the renderer named in `DECISION_RENDERER`.
+
+Mostly superseded: Granite Switch now has its own `/v1/systemone` route
+(`granite_switch.vllm.structured_decisions`, vLLM 0.32). Use that unless you need `/v1/decisions`,
+`choice` questions with more than 26 options, or a vLLM older than 0.32. This plugin is still fixed
+and tested for those cases.
 """
 
 from __future__ import annotations
@@ -22,9 +28,11 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, NamedTuple
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationInfo, field_validator, model_validator
 from pydantic import ValidationError as PydanticValidationError
 from starlette.routing import Match
+
+from granite_switch_decision.decision_specs import QuestionError, SpecRenderer, load_decision_specs
 
 if TYPE_CHECKING:
     from argparse import Namespace
@@ -69,6 +77,51 @@ def _load_renderer():
         return getattr(module, func_name)
     except AttributeError as e:
         raise RuntimeError(f"{_RENDERER_ENV}={path!r}: module {module_name!r} has no attribute {func_name!r}") from e
+
+
+def _resolve_spec_adapter_name(default_adapter: str | None, decision_specs: dict[str, Any]) -> str:
+    """The decision adapter to serve when the checkpoint publishes `decision_specs`:
+    `DECISION_ADAPTER_NAME` if set (it must have a spec), else the checkpoint's `decision_adapter`."""
+    override = os.environ.get(_ADAPTER_NAME_ENV)
+    if override:
+        if override in decision_specs:
+            return override
+        raise RuntimeError(
+            f"{_ADAPTER_NAME_ENV}={override!r} has no entry in this checkpoint's "
+            f"decision_specs {sorted(decision_specs)!r}"
+        )
+    if default_adapter is None:
+        raise RuntimeError("this checkpoint's decision_specs name no default decision_adapter")
+    return default_adapter
+
+
+def _served_chat_template(chat, args) -> tuple[str | None, dict[str, Any]]:
+    """The chat template and default chat-template kwargs the server renders with (`--chat-template`,
+    `--default-chat-template-kwargs`), so the startup probes check what a read is served with."""
+    template = getattr(chat, "chat_template", None)
+    if template is None and getattr(args, "chat_template", None):
+        raise RuntimeError(
+            "--chat-template is set, but the served chat template cannot be read from vLLM's chat serving "
+            "object, so the activation probe cannot use it"
+        )
+    kwargs = getattr(chat, "default_chat_template_kwargs", None) or getattr(args, "default_chat_template_kwargs", None)
+    return template, dict(kwargs or {})
+
+
+def _refuse_legacy_renderer_settings() -> None:
+    """With `decision_specs` the checkpoint owns the prompt. A custom renderer or the experimental
+    system prompt would be silently ignored, so refuse them; the marker is ignored on purpose (the
+    image sets a default)."""
+    if os.environ.get(_RENDERER_ENV):
+        raise RuntimeError(
+            f"{_RENDERER_ENV} is set, but this checkpoint publishes decision_specs, which build the prompt: "
+            f"unset {_RENDERER_ENV}"
+        )
+    if os.environ.get("DECISION_EXPERIMENTAL_SYSTEM_PROMPT", "0") != "0":
+        raise RuntimeError(
+            "DECISION_EXPERIMENTAL_SYSTEM_PROMPT is set, but this checkpoint publishes decision_specs, "
+            "whose own system_prompt applies: unset it"
+        )
 
 
 def _resolve_adapter_name(chat) -> str:
@@ -181,8 +234,13 @@ class SystemOneRequest(BaseModel):
     request_id: str | None = None
 
     @model_validator(mode="after")
-    def _check_vllm_fields(self) -> SystemOneRequest:
-        if self.instructions is not None:
+    def _check_vllm_fields(self, info: ValidationInfo) -> SystemOneRequest:
+        # With `decision_specs` (context {"specs": True}) the checkpoint's spec decides about request-level
+        # instructions and the handler checks `chat_template_kwargs` (see SpecRenderer.select_adapter).
+        specs = bool((info.context or {}).get("specs"))
+        if specs and self.instructions is not None and not isinstance(self.instructions, str):
+            raise ValueError("`instructions` must be a string")
+        if self.instructions is not None and not specs:
             raise ValueError(_NO_REQUEST_CONTEXT)
         _check_cache_salt(self.cache_salt)
         _check_joint(self.joint)
@@ -191,6 +249,8 @@ class SystemOneRequest(BaseModel):
                 raise ValueError(f"`{field}` is not supported: this server serves a text decision adapter")
         if self.priority != 0:
             raise ValueError("`priority` is not supported: requests are not scheduled by priority")
+        if specs:
+            return self
         kwargs = self.chat_template_kwargs or {}
         if "adapter_name" in kwargs:
             raise ValueError("`chat_template_kwargs.adapter_name` is set by the server")
@@ -727,6 +787,9 @@ class ReadOptions(NamedTuple):
     """Per-request settings every engine read of a request shares."""
 
     cache_salt: str | None = None
+    # With `decision_specs`: the adapter this request reads with, and its request-level instructions.
+    adapter_name: str | None = None
+    request_instructions: str | None = None
 
 
 def _check_activation(tok, renderer, adapter_name: str) -> None:
@@ -774,6 +837,7 @@ async def _fetch_label_logprobs(
     msgs: list[dict[str, str]],
     label_ids_chunk: list[int],
     cache_salt: str | None = None,
+    template_kwargs: dict[str, Any] | None = None,
 ):
     """One `create_chat_completion` call for the logprobs of `label_ids_chunk` over the
     rendered `msgs`. Returns the raw response; a question with more than
@@ -794,7 +858,7 @@ async def _fetch_label_logprobs(
         logprob_token_ids=label_ids_chunk,
         return_tokens_as_token_ids=True,
         # Never caller-supplied: the template renders other keys unescaped, and the adapter is the server's.
-        chat_template_kwargs={"adapter_name": adapter_name},
+        chat_template_kwargs={"adapter_name": adapter_name, **(template_kwargs or {})},
         cache_salt=cache_salt,
     )
     resp = await chat.create_chat_completion(req)
@@ -831,12 +895,30 @@ async def _answer_question(
         descs = list(q.criteria)
         keys = [str(i) for i in range(len(descs))]
 
-    msgs, label_ids = renderer(tok, state, q.instructions, descs)
+    template_kwargs: dict[str, Any] | None = None
+    if isinstance(renderer, SpecRenderer):
+        adapter_name = options.adapter_name or adapter_name
+        try:
+            parsed = renderer.parse_question(name, q.type, q.instructions, q.criteria)
+            msgs, label_ids = renderer.render(adapter_name, parsed, state, options.request_instructions)
+        except QuestionError as e:
+            raise EngineError(str(e), 400) from e
+        if q.type == "noul":
+            # vLLM's noul options are (yes, no); this plugin's answer order is (false, true).
+            label_ids = label_ids[::-1]
+        # The official route reads with thinking off.
+        template_kwargs = {"enable_thinking": False}
+    else:
+        msgs, label_ids = renderer(tok, state, q.instructions, descs)
 
     # Over 128 labels: one request per chunk over the same prompt, so chunks can share the prefix cache.
     async def read(chunk: list[int]):
         async with reads:
-            return await _fetch_label_logprobs(chat, served_model, adapter_name, msgs, chunk, options.cache_salt)
+            if template_kwargs is None:
+                return await _fetch_label_logprobs(chat, served_model, adapter_name, msgs, chunk, options.cache_salt)
+            return await _fetch_label_logprobs(
+                chat, served_model, adapter_name, msgs, chunk, options.cache_salt, template_kwargs
+            )
 
     tasks = [asyncio.ensure_future(read(chunk)) for chunk in _chunk_label_ids(label_ids)]
     try:
@@ -1051,6 +1133,15 @@ def _internal_answer_to_decisions(
     }
 
 
+def _check_spec_questions(renderer: SpecRenderer, questions: list[tuple[str, Question]]) -> None:
+    """With `decision_specs`, vLLM 0.32's request limits, checked before any read: at most 64 questions and
+    each question's option rules. Raises QuestionError."""
+    if len(questions) > renderer.max_questions:
+        raise QuestionError(f"questions: at most {renderer.max_questions} for this model")
+    for name, q in questions:
+        renderer.parse_question(name, q.type, q.instructions, q.criteria)
+
+
 async def _handle_systemone(raw_request: Request) -> Response:
     state = raw_request.app.state
     chat = getattr(state, "decision_chat", None)
@@ -1071,10 +1162,23 @@ async def _handle_systemone(raw_request: Request) -> Response:
     except ValueError as e:
         return _error(HTTPStatus.BAD_REQUEST, str(e))
 
+    renderer = getattr(state, "decision_renderer", None)
     try:
-        req = SystemOneRequest.model_validate(data)
+        req = SystemOneRequest.model_validate(data, context={"specs": isinstance(renderer, SpecRenderer)})
     except PydanticValidationError as e:
         return _validation_error_response(e)
+
+    read_options = ReadOptions(req.cache_salt)
+    if isinstance(renderer, SpecRenderer):
+        try:
+            read_options = ReadOptions(
+                req.cache_salt,
+                renderer.select_adapter(req.chat_template_kwargs),
+                req.instructions or None,
+            )
+            _check_spec_questions(renderer, list(req.questions.items()))
+        except QuestionError as e:
+            return _error(HTTPStatus.BAD_REQUEST, str(e))
 
     danger_zone = raw_request.headers.get(DANGER_ZONE_HEADER, "").strip().lower() == "true"
     try:
@@ -1094,7 +1198,7 @@ async def _handle_systemone(raw_request: Request) -> Response:
         try:
             results = await _run_until_disconnect(
                 raw_request,
-                _answer_all(state, req.state, list(req.questions.items()), ReadOptions(req.cache_salt)),
+                _answer_all(state, req.state, list(req.questions.items()), read_options),
             )
         except EngineError as e:
             return _error(e.status, str(e))
@@ -1162,6 +1266,12 @@ async def _handle_decisions(raw_request: Request) -> Response:
     except ValueError as e:
         return _openai_error(HTTPStatus.BAD_REQUEST, str(e))
 
+    renderer = getattr(state, "decision_renderer", None)
+    if isinstance(renderer, SpecRenderer):
+        try:
+            _check_spec_questions(renderer, [(key, internal) for key, internal, _ in translated])
+        except QuestionError as e:
+            return _openai_error(HTTPStatus.BAD_REQUEST, str(e))
     work = _answer_all(
         state, state_text, [(key, internal) for key, internal, _ in translated], ReadOptions(req.cache_salt)
     )
@@ -1254,6 +1364,22 @@ class DecisionPlugin:
         state.decision_served_model = state.decision_served_names[0]
         _warn_if_speculative(args)
         # A bad adapter name or renderer must stop the server, not serve wrong answers.
+        default_adapter, decision_specs = load_decision_specs(chat.model_config.hf_config)
+        if decision_specs:
+            # The checkpoint publishes its own prompt: render from it, and ignore the legacy
+            # marker (a header-triggered adapter has none). `SpecRenderer` runs the activation probes.
+            _refuse_legacy_renderer_settings()
+            chat_template, template_kwargs = _served_chat_template(chat, args)
+            state.decision_renderer = SpecRenderer(
+                state.decision_tokenizer,
+                _resolve_spec_adapter_name(default_adapter, decision_specs),
+                decision_specs,
+                chat_template=chat_template,
+                template_kwargs=template_kwargs,
+            )
+            state.decision_adapter_name = state.decision_renderer.default_adapter
+            state.decision_limiter = _Limiter(_max_concurrent())
+            return
         state.decision_adapter_name = _resolve_adapter_name(chat)
         state.decision_renderer = _load_renderer()
         state.decision_limiter = _Limiter(_max_concurrent())
