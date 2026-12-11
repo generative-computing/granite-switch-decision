@@ -400,6 +400,45 @@ def test_an_explicit_label_list_serves_every_option_it_allows(tok, monkeypatch, 
     assert probabilities == sorted(probabilities, reverse=True)
 
 
+def test_probabilities_across_a_chunk_boundary_are_the_exact_softmax(tok, monkeypatch):
+    """151 labels are read as 128 + 23. Label i has logprob -0.05 * i in whichever chunk it lands, so the
+    answer must be the plain softmax over all 151, with no offset between chunks."""
+    import math
+
+    served = Served(tok, monkeypatch, spec_kwargs={"labels": WIDE_LABELS})
+    count = 151
+    rank = {tok(label, add_special_tokens=False)["input_ids"][0]: i for i, label in enumerate(WIDE_LABELS[:count])}
+    chunks: list[list[int]] = []
+
+    async def fake_fetch(
+        chat, served_model, adapter_name, msgs, label_ids_chunk, cache_salt=None, template_kwargs=None
+    ):
+        chunks.append(list(label_ids_chunk))
+        top = [SimpleNamespace(token=f"token_id:{t}", logprob=-0.05 * rank[t]) for t in label_ids_chunk]
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    logprobs=SimpleNamespace(content=[SimpleNamespace(token=top[0].token, top_logprobs=top)])
+                )
+            ],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=1, prompt_tokens_details=None),
+        )
+
+    monkeypatch.setattr(sp, "_fetch_label_logprobs", fake_fetch)
+    resp = served.client.post(
+        "/v1/systemone",
+        json={"model": "granite-switch", **_request("choice", "s", "q?", {f"o{i}": "d" for i in range(count)})},
+    )
+    assert resp.status_code == 200, resp.text
+    assert sorted(len(c) for c in chunks) == [23, 128]
+    weights = [math.exp(-0.05 * i) for i in range(count)]
+    total = sum(weights)
+    probabilities = resp.json()["answers"]["q"]["probabilities"]
+    for i in (0, 1, 127, 128, 129, 150):  # both sides of the boundary
+        assert probabilities[f"o{i}"] == pytest.approx(weights[i] / total, rel=1e-12)
+    assert sum(probabilities.values()) == pytest.approx(1.0)
+
+
 def test_an_explicit_label_list_over_255_options_is_refused_by_the_wire_model(tok, monkeypatch):
     served = Served(tok, monkeypatch, spec_kwargs={"labels": WIDE_LABELS})
     criteria = {f"o{i}": "d" for i in range(256)}
