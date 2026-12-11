@@ -347,8 +347,14 @@ tests run granite-switch's strategy class next to the plugin to check it. What s
 - **Wire format.** The plugin validates jev's request schema, which is stricter than vLLM's: `model` is
   required, unknown fields are refused, `images`, `audio`, `videos`, `joint` and a non-zero `priority` are
   refused, and an option description must be a string, object, array or null (a number is a 422 here and
-  `str()`ed there). jev allows up to 255 choice options; with `decision_specs` the spec's labels and vLLM's
-  26-option cap apply, as on granite-switch's route.
+  `str()`ed there). jev allows up to 255 choice options; with `decision_specs` the spec's label list
+  sets the cap (see the next item).
+- **Wide label lists.** A spec with `labels: letters` serves at most 26 options, as granite-switch's route does.
+  A spec that lists its labels explicitly (A..Z then AA, AB, ... for an adapter trained on that scheme) serves as
+  many options as it lists, up to 255. granite-switch's route stops at 26 only because vLLM 0.32's choice label
+  set is A..Z; nothing in vLLM 0.30, which this plugin serves, forces it. Reads of more than 128 labels run as
+  several requests over the same prompt, because vLLM caps `logprob_token_ids` at 128 ids per request; the
+  prefix cache serves the repeats (the same mechanism as the legacy path).
 - **Object text.** Option descriptions, score levels and a question's `instructions` that are objects or
   arrays are written with Python's `str()` (`{'a': 1}`), as vLLM does, not as JSON. This looks like an upstream
   granite-switch/vLLM wart (the state is JSON), and is kept so prompts stay identical. Without `decision_specs`
