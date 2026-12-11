@@ -211,12 +211,17 @@ include the libraries. If you run the plugin in your own environment, install `v
 it the server starts and passes `/health`, then answers every audio request with HTTP 500 "Please
 install vllm[audio]".
 
-granite-switch at the pinned commit has no default speech model: a checkpoint with speech input on must name
-`asr_model_id` (or bundle the model), or loading fails. `serve.sh` now checks that up front. Checkpoints
-composed before granite-switch 0.1.2 may have it null; add it to their `config.json`. A config that pins
-`asr_model_revision` (new composes do, to the English-only release) needs that exact revision in the offline
-cache, and the `-asr` image bakes the revision below, so build it with `--build-arg ASR_REVISION=<revision>`
-when they differ; the check names the missing model.
+The published 4.1 checkpoints enable speech input with a null `asr_model_id`. granite-switch 0.1.1 then used the
+speech model above, and the pinned granite-switch refuses a null id, so `serve.sh` names that model itself: with
+`DECISION_SPEECH_INPUT=1` and no `asr_model_id` (and no bundled model) it passes
+`--hf-overrides '{"asr_model_id": "ibm-granite/granite-speech-5.0-470m-turboctc", "asr_model_revision": "<ASR_REVISION>"}'`,
+the revision being the one the image bakes (the `ASR_REVISION` build argument), and the startup check looks for exactly
+that revision in the cache. A checkpoint that names its own `asr_model_id` is left alone, and one that pins
+`asr_model_revision` needs that exact revision in the offline cache, so build with
+`--build-arg ASR_REVISION=<revision>` when it differs from the baked one. If you pass your own `--hf-overrides` JSON
+after the image name, `serve.sh` merges it with its own keys and your values win. Outside `serve.sh`
+(plain `vllm serve`) a null `asr_model_id` with speech on fails at load; set `asr_model_id` in the checkpoint's
+`config.json` or in `--hf-overrides` yourself.
 
 The `-asr` image bakes in the multilingual release of the speech model; its model card lists the
 supported languages. To bake in the earlier English-only revision instead, pass

@@ -27,10 +27,15 @@ AUDIO_MODULES = ("av", "scipy", "soundfile", "soxr")
 _AUDIO_MODULES_ENV = "DECISION_PREFLIGHT_AUDIO_MODULES"
 
 # granite-switch's DEFAULT_ASR_MODEL_ID (0.1.1: granite_switch/vllm/audio/asr.py; later:
-# granite_switch/config.py), which the composer writes into a new audio checkpoint. granite-switch 0.1.1
-# also used it when `asr_model_id` was null; the pinned commit rejects a null id instead (see
-# `asr_config_problem`). tests/test_preflight.py compares it with the installed copy.
+# granite_switch/config.py). granite-switch 0.1.1 loaded it when a checkpoint's `asr_model_id` was null, which
+# the published 4.1 checkpoints are; the pinned commit refuses a null id. `asr_overrides` restores the
+# 0.1.1 behaviour by naming this model, at DEFAULT_ASR_REVISION, which is the revision the `-asr` image bakes
+# (Dockerfile ASR_REVISION). tests/test_preflight.py compares both with the Dockerfile and the installed copy.
 DEFAULT_ASR_MODEL_ID = "ibm-granite/granite-speech-5.0-470m-turboctc"
+DEFAULT_ASR_REVISION = "1dd23f46f6d4e6eae2531982ba2e33220086dd97"
+# The image sets these from its ASR_MODEL and ASR_REVISION build arguments.
+_ASR_MODEL_ENV = "DECISION_DEFAULT_ASR_MODEL"
+_ASR_REVISION_ENV = "DECISION_DEFAULT_ASR_REVISION"
 
 _TRUE = {"1", "ON", "YES", "TRUE"}
 
@@ -60,22 +65,34 @@ def _cached(model_id: str, cache: Path, revision: str | None = None) -> bool:
     return any((snap / "config.json").is_file() for snap in snapshots.iterdir())
 
 
-def asr_config_problem(model_dir: Path) -> str | None:
-    """Why granite-switch would refuse this checkpoint's speech config at load, or None. The pinned
-    granite-switch has no default speech model: `asr_enabled` with neither `asr_model_id` nor
-    `asr_bundled_path` raises at load, so catch it here, before the server is up and passing /health."""
+def _config(model_dir: Path) -> dict:
     config_path = model_dir / "config.json"
-    if not config_path.is_file():
-        return None
-    config = json.loads(config_path.read_text())
+    return json.loads(config_path.read_text()) if config_path.is_file() else {}
+
+
+def asr_overrides(model_dir: Path, env: Mapping[str, str]) -> dict[str, str]:
+    """The `--hf-overrides` that give a null `asr_model_id` the speech model granite-switch 0.1.1 fell back
+    to, or {}. Only for a checkpoint with speech input that names no model and bundles none; one that names
+    its own `asr_model_id` is left alone."""
+    config = _config(model_dir)
     if not config.get("asr_enabled") or config.get("asr_bundled_path") or config.get("asr_model_id"):
-        return None
-    return (
-        "this checkpoint has asr_enabled but no asr_model_id. Serving no longer falls back to a built-in "
-        "ASR model; the config must name it. Re-compose with --enable-audio, or add to the checkpoint's "
-        f'config.json: "asr_model_id": "{DEFAULT_ASR_MODEL_ID}" (and "asr_model_revision"). Checkpoints composed '
-        "before granite-switch 0.1.2 need this. Or leave DECISION_SPEECH_INPUT unset or 0 if you do not need audio."
-    )
+        return {}
+    return {
+        "asr_model_id": env.get(_ASR_MODEL_ENV) or DEFAULT_ASR_MODEL_ID,
+        "asr_model_revision": env.get(_ASR_REVISION_ENV) or DEFAULT_ASR_REVISION,
+    }
+
+
+def merged_overrides(model_dir: Path, *, speech_input: bool, user: str, env: Mapping[str, str]) -> dict:
+    """Every `--hf-overrides` key serve.sh sets, merged with the caller's own `--hf-overrides` JSON, whose
+    values win: speech off, or the speech-model fallback."""
+    merged: dict = {"asr_enabled": False} if not speech_input else asr_overrides(model_dir, env)
+    if user.strip():
+        extra = json.loads(user)
+        if not isinstance(extra, dict):
+            raise ValueError(f"--hf-overrides must be a JSON object, not {user!r}")
+        merged.update(extra)
+    return merged
 
 
 def missing_asr_model(model_dir: Path, env: Mapping[str, str]) -> str | None:
@@ -88,10 +105,12 @@ def missing_asr_model(model_dir: Path, env: Mapping[str, str]) -> str | None:
         return None  # speech input off, or online so the model downloads on first use
     if config.get("asr_bundled_path"):
         return None  # the speech model is bundled inside the checkpoint
-    model_id = config.get("asr_model_id")
+    fallback = asr_overrides(model_dir, env)
+    model_id = fallback.get("asr_model_id") or config.get("asr_model_id")
     if not model_id:
-        return None  # `asr_config_problem` reports it
-    return None if _cached(model_id, hub_cache_dir(env), config.get("asr_model_revision")) else model_id
+        return None
+    revision = fallback.get("asr_model_revision") or config.get("asr_model_revision")
+    return None if _cached(model_id, hub_cache_dir(env), revision) else model_id
 
 
 def missing_audio_modules(model_dir: Path) -> list[str]:
@@ -106,6 +125,22 @@ def missing_audio_modules(model_dir: Path) -> list[str]:
 
 
 def main(argv: list[str]) -> int:
+    if argv[:1] == ["--hf-overrides"]:
+        # serve.sh: print the merged --hf-overrides JSON for MODEL_DIR (nothing if there is none).
+        if len(argv) != 4 or argv[2] not in ("0", "1"):
+            print(
+                "usage: python3 -m granite_switch_decision.preflight --hf-overrides MODEL_DIR 0|1 USER_JSON",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            merged = merged_overrides(Path(argv[1]), speech_input=argv[2] == "1", user=argv[3], env=os.environ)
+        except ValueError as e:  # includes json.JSONDecodeError
+            print(f"granite-switch-decision: invalid --hf-overrides: {e}", file=sys.stderr)
+            return 2
+        if merged:
+            print(json.dumps(merged))
+        return 0
     if len(argv) != 1:
         print("usage: python3 -m granite_switch_decision.preflight MODEL_DIR", file=sys.stderr)
         return 2
@@ -120,10 +155,6 @@ def main(argv: list[str]) -> int:
             "Leave DECISION_SPEECH_INPUT unset or 0 if you do not need audio.",
             file=sys.stderr,
         )
-        return 1
-    problem = asr_config_problem(Path(argv[0]))
-    if problem:
-        print(f"granite-switch-decision: {problem}", file=sys.stderr)
         return 1
     model_id = missing_asr_model(Path(argv[0]), os.environ)
     if model_id is None:

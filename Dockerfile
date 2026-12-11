@@ -36,6 +36,9 @@ RUN python3 -m pip list --format=freeze | grep -i -E "^(vllm|torch|torchaudio|to
 # does not create refs/main, which the offline lookup needs, so the next lines write it.
 ARG ASR_MODEL=ibm-granite/granite-speech-5.0-470m-turboctc
 ARG ASR_REVISION=1dd23f46f6d4e6eae2531982ba2e33220086dd97
+# serve.sh names this model and revision when speech input is on and a checkpoint's asr_model_id is null
+# (the published 4.1 checkpoints), as granite-switch 0.1.1 did on its own; the pinned one refuses a null id.
+ENV DECISION_DEFAULT_ASR_MODEL=${ASR_MODEL} DECISION_DEFAULT_ASR_REVISION=${ASR_REVISION}
 RUN if [ "$WITH_ASR" = "1" ]; then \
         hf download ${ASR_MODEL} --revision ${ASR_REVISION} --cache-dir /opt/hf-cache --exclude "*.py" > /dev/null \
         && mkdir -p /opt/hf-cache/models--${ASR_MODEL//\//--}/refs \
