@@ -20,9 +20,6 @@ case "${DECISION_SPEECH_INPUT:-0}" in
     0|1) ;;
     *) echo "DECISION_SPEECH_INPUT must be 0 or 1, not '$DECISION_SPEECH_INPUT'" >&2; exit 2 ;;
 esac
-if [ "${DECISION_SPEECH_INPUT:-0}" = 1 ]; then
-    python3 -m granite_switch_decision.preflight "$MODEL_DIR"
-fi
 # One --hf-overrides for everything this script sets (speech off, or the speech model a null
 # asr_model_id falls back to), merged with the caller's own --hf-overrides JSON, whose values win.
 # vLLM takes several keys as one JSON object.
@@ -37,6 +34,10 @@ while [ $# -gt 0 ]; do
         *) PASSTHROUGH+=("$1"); shift ;;
     esac
 done
+# With speech input on, check the model and revision that will actually be used, caller's overrides included.
+if [ "${DECISION_SPEECH_INPUT:-0}" = 1 ]; then
+    python3 -m granite_switch_decision.preflight "$MODEL_DIR" "$USER_HF_OVERRIDES"
+fi
 HF_OVERRIDES=$(python3 -m granite_switch_decision.preflight --hf-overrides "$MODEL_DIR" "${DECISION_SPEECH_INPUT:-0}" "$USER_HF_OVERRIDES")
 SPEECH_ARGS=()
 if [ -n "$HF_OVERRIDES" ]; then SPEECH_ARGS=(--hf-overrides "$HF_OVERRIDES"); fi

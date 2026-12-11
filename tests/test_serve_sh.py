@@ -314,3 +314,22 @@ def test_startup_tuning_and_the_speech_fallback_work_together(tmp_path):
     ]
     assert argv[-2:] == ["--api-key", "k"]
     assert cache_env["VLLM_CACHE_ROOT"] == str(tmp_path / "cache" / "vllm")
+
+
+CALLER_ID = ("--hf-overrides", '{"asr_model_id": "acme/speech-1"}')
+
+
+def test_a_callers_asr_model_id_that_is_not_cached_stops_before_vllm(tmp_path):
+    _cache_baked_model(tmp_path)  # only the baked model is cached, which is not the caller's
+    done, argv, _ = _run(tmp_path, {"DECISION_SPEECH_INPUT": "1"}, *CALLER_ID, config=PUBLISHED)
+    assert done.returncode == 1 and argv == []
+    assert "acme/speech-1" in done.stderr
+
+
+def test_a_callers_asr_model_id_is_passed_without_the_baked_revision(tmp_path):
+    snap = tmp_path / "empty-cache" / "models--acme--speech-1" / "snapshots" / "abc"
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text("{}")
+    done, argv, _ = _run(tmp_path, {"DECISION_SPEECH_INPUT": "1"}, *CALLER_ID, config=PUBLISHED)
+    assert done.returncode == 0, done.stderr
+    assert _override(argv) == {"asr_model_id": "acme/speech-1"}
