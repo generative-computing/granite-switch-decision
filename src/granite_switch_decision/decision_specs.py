@@ -25,8 +25,12 @@ from collections.abc import Sequence
 from types import ModuleType
 from typing import Any, NamedTuple
 
-# vLLM 0.32's per-type label sets (question_types.py): a choice is A..Z, a noul two, a score 0..9.
-_CHOICE_CAP = len(string.ascii_uppercase)
+# vLLM 0.32's per-type label sets (question_types.py): a noul has two, a score 0..9. Its choice set is A..Z,
+# which the spec's own labels replace (see _CHOICE_CAP).
+_LETTERS = len(string.ascii_uppercase)
+# A choice is bounded by the spec's label list: `letters` is A..Z (26, vLLM 0.32's label set), an explicit list
+# can be longer. 255 is jev's and the legacy path's maximum.
+_CHOICE_CAP = 255
 _NOUL_CAP = 2
 _SCORE_CAP = len(string.digits)
 _MAX_QUESTIONS = 64
@@ -131,7 +135,7 @@ class SpecRenderer:
             except ds.DecisionSpecError as e:
                 raise RuntimeError(f"decision adapter {name!r}: {e}") from e
         widest = max((len(a.pool) for a in self._adapters.values()), default=0)
-        self.max_options = min(widest or _CHOICE_CAP, _CHOICE_CAP)
+        self.max_options = min(widest or _LETTERS, _CHOICE_CAP)
 
     def select_adapter(self, chat_template_kwargs: dict[str, Any] | None) -> str:
         """The decision adapter a request reads with, by the official strategy's rules."""

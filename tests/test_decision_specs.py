@@ -27,6 +27,7 @@ from fastapi.testclient import TestClient
 from synthetic_checkpoint import (
     CONTROL_TOKEN,
     USER_HEADER,
+    WIDE_LABELS,
     chat_template,
     hf_config,
     make_tokenizer,
@@ -375,6 +376,55 @@ def test_a_narrow_label_pool_caps_every_question_type(tok, monkeypatch):
         ("noul", None),
     ):
         served.compare(_request(qtype, "s", "q?", criteria), noul=qtype == "noul")
+
+
+@pytest.mark.parametrize("count", [27, 77, 151, 255])
+def test_an_explicit_label_list_serves_every_option_it_allows(tok, monkeypatch, count):
+    """vLLM 0.30 caps nothing here; the official route's 26 is vLLM 0.32's own label set. More than 128
+    labels are read in chunks, as on the legacy path."""
+    served = Served(tok, monkeypatch, spec_kwargs={"labels": WIDE_LABELS})
+    criteria = {f"o{i}": f"option {i}" for i in range(count)}
+    resp = served.systemone(_request("choice", "s", "q?", criteria))
+    assert resp.status_code == 200, resp.text
+    chunks = [r["label_ids"] for r in served.reads]
+    assert len(chunks) == -(-count // 128) and all(len(c) <= 128 for c in chunks)
+    expected = [tok(label, add_special_tokens=False)["input_ids"] for label in WIDE_LABELS[:count]]
+    assert all(len(ids) == 1 for ids in expected)
+    assert sorted(i for c in chunks for i in c) == sorted(ids[0] for ids in expected)
+    # The prompt lists option i under label i, and the answer maps the label ids back to the options.
+    lines = served.reads[0]["messages"][-1]["content"].split("Options:\n")[1].split("\n\nReply")[0].split("\n")
+    assert lines == [f"{label}: option {i}" for i, label in enumerate(WIDE_LABELS[:count])]
+    answer = resp.json()["answers"]["q"]
+    assert answer["choice"] == "o0"
+    probabilities = [answer["probabilities"][f"o{i}"] for i in range(count)]
+    assert probabilities == sorted(probabilities, reverse=True)
+
+
+def test_an_explicit_label_list_over_255_options_is_refused_by_the_wire_model(tok, monkeypatch):
+    served = Served(tok, monkeypatch, spec_kwargs={"labels": WIDE_LABELS})
+    criteria = {f"o{i}": "d" for i in range(256)}
+    assert served.systemone(_request("choice", "s", "q?", criteria)).status_code == 422
+
+
+def test_the_letters_pool_still_refuses_27_options(tok, monkeypatch):
+    served = Served(tok, monkeypatch)
+    resp = served.systemone(_request("choice", "s", "q?", {f"o{i}": "d" for i in range(27)}))
+    assert resp.status_code == 400 and "at most 26 options" in resp.text
+    assert not served.reads
+
+
+def test_a_wide_list_is_limited_to_the_spec_it_has(tok, monkeypatch):
+    served = Served(tok, monkeypatch, spec_kwargs={"labels": WIDE_LABELS[:40]})
+    assert served.systemone(_request("choice", "s", "q?", {f"o{i}": "d" for i in range(40)})).status_code == 200
+    resp = served.systemone(_request("choice", "s", "q?", {f"o{i}": "d" for i in range(41)}))
+    assert resp.status_code == 400 and "at most 40 options" in resp.text
+
+
+@pytest.mark.parametrize("case", [c for c in CASES if c[0] != "choice-wide"], ids=lambda c: c[0])
+def test_a_wide_spec_matches_the_official_strategy_up_to_26_options(tok, monkeypatch, case):
+    _, qtype, state, instructions, criteria = case
+    served = Served(tok, monkeypatch, spec_kwargs={"labels": WIDE_LABELS})
+    served.compare(_request(qtype, state, instructions, criteria), noul=qtype == "noul")
 
 
 def test_the_decisions_route_builds_the_same_prompt_as_systemone(tok, monkeypatch):

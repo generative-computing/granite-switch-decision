@@ -10,6 +10,7 @@ Everything here is written for the tests; none of it is a real model's.
 from __future__ import annotations
 
 import copy
+import string
 from types import SimpleNamespace
 
 SPECIAL_TOKENS = [
@@ -23,6 +24,9 @@ SPECIAL_TOKENS = [
 ]
 
 ADAPTERS = ("decision", "other")
+
+# 255 labels: A..Z, then two-letter labels, the scheme the legacy renderer builds.
+WIDE_LABELS = [*string.ascii_uppercase, *(a + b for a in string.ascii_uppercase for b in string.ascii_uppercase)][:255]
 
 
 def chat_template(*, activation_condition: str = "true") -> str:
@@ -60,7 +64,11 @@ def make_tokenizer():
 
     alphabet = pre_tokenizers.ByteLevel.alphabet()
     vocab = {ch: i for i, ch in enumerate(sorted(alphabet))}
-    core = Tokenizer(models.BPE(vocab=vocab, merges=[], unk_token=None))
+    # Every two-capital-letter string is one token (AA, AB, ...), as in the real vocabularies, so a spec can
+    # list A..Z then the two-letter labels.
+    pairs = [a + b for a in string.ascii_uppercase for b in string.ascii_uppercase]
+    vocab.update({pair: len(vocab) + i for i, pair in enumerate(pairs)})
+    core = Tokenizer(models.BPE(vocab=vocab, merges=[(pair[0], pair[1]) for pair in pairs], unk_token=None))
     core.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
     core.decoder = decoders.ByteLevel()
     tok = PreTrainedTokenizerFast(
