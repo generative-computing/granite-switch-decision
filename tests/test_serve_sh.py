@@ -17,7 +17,17 @@ SERVE_SH = Path(__file__).resolve().parent.parent / "serve.sh"
 OVERRIDE = '{"asr_enabled": false}'
 
 
-def _run(tmp_path: Path, extra_env: dict[str, str], *args: str, asr_enabled: bool = True):
+MODEL = "ibm-granite/granite-speech-5.0-470m-turboctc"
+BAKED_REVISION = "1dd23f46f6d4e6eae2531982ba2e33220086dd97"
+
+
+def _cache_baked_model(tmp_path: Path, revision: str = BAKED_REVISION) -> None:
+    snap = tmp_path / "empty-cache" / f"models--{MODEL.replace('/', '--')}" / "snapshots" / revision
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text("{}")
+
+
+def _run(tmp_path: Path, extra_env: dict[str, str], *args: str, asr_enabled: bool = True, config: dict | None = None):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     stub = bin_dir / "vllm"
@@ -30,7 +40,7 @@ def _run(tmp_path: Path, extra_env: dict[str, str], *args: str, asr_enabled: boo
     model_dir = tmp_path / "model"
     model_dir.mkdir()
     (model_dir / "config.json").write_text(
-        json.dumps({"asr_enabled": asr_enabled, "asr_model_id": "ibm-granite/granite-speech-5.0-470m-turboctc"})
+        json.dumps(config if config is not None else {"asr_enabled": asr_enabled, "asr_model_id": MODEL})
     )
     out = tmp_path / "args.txt"
     env_out = tmp_path / "env.txt"
@@ -207,3 +217,100 @@ def test_unwritable_cache_dir_falls_back_to_ephemeral_caches(tmp_path):
     assert cache_env == {}
     assert "not writable" in done.stderr
     assert "startup: mode=default" in done.stdout
+
+
+# A published checkpoint (granite-switch-4.1-8b and -30b) has speech on and a null asr_model_id. granite-switch
+# 0.1.1 fell back to the speech model then; the pinned one refuses, so serve.sh names it.
+PUBLISHED = {"asr_enabled": True, "asr_model_id": None, "asr_model_revision": None}
+FALLBACK = {"asr_model_id": MODEL, "asr_model_revision": BAKED_REVISION}
+
+
+def _override(argv: list[str]) -> dict:
+    assert argv.count("--hf-overrides") == 1
+    return json.loads(argv[argv.index("--hf-overrides") + 1])
+
+
+def test_speech_on_with_a_null_asr_model_id_names_the_baked_model_and_revision(tmp_path):
+    _cache_baked_model(tmp_path)
+    done, argv, _ = _run(tmp_path, {"DECISION_SPEECH_INPUT": "1"}, config=PUBLISHED)
+    assert done.returncode == 0, done.stderr
+    assert _override(argv) == FALLBACK
+
+
+def test_speech_on_with_a_missing_asr_model_id_key_does_the_same(tmp_path):
+    _cache_baked_model(tmp_path)
+    done, argv, _ = _run(tmp_path, {"DECISION_SPEECH_INPUT": "1"}, config={"asr_enabled": True})
+    assert done.returncode == 0, done.stderr
+    assert _override(argv) == FALLBACK
+
+
+def test_the_fallback_model_missing_from_the_cache_stops_before_vllm(tmp_path):
+    done, argv, _ = _run(tmp_path, {"DECISION_SPEECH_INPUT": "1"}, config=PUBLISHED)
+    assert done.returncode == 1 and argv == []
+    assert MODEL in done.stderr
+
+
+def test_a_checkpoint_naming_its_own_speech_model_gets_no_override(tmp_path):
+    cache = tmp_path / "empty-cache" / "models--acme--speech" / "snapshots" / "abc"
+    cache.mkdir(parents=True)
+    (cache / "config.json").write_text("{}")
+    config = {"asr_enabled": True, "asr_model_id": "acme/speech", "asr_model_revision": None}
+    done, argv, _ = _run(tmp_path, {"DECISION_SPEECH_INPUT": "1"}, config=config)
+    assert done.returncode == 0, done.stderr
+    assert "--hf-overrides" not in argv
+
+
+def test_the_users_own_hf_overrides_merge_with_the_speech_fallback(tmp_path):
+    _cache_baked_model(tmp_path)
+    done, argv, _ = _run(
+        tmp_path,
+        {"DECISION_SPEECH_INPUT": "1"},
+        "--hf-overrides",
+        '{"max_position_embeddings": 9}',
+        "--api-key",
+        "k",
+        config=PUBLISHED,
+    )
+    assert done.returncode == 0, done.stderr
+    assert _override(argv) == {**FALLBACK, "max_position_embeddings": 9}
+    assert argv[-2:] == ["--api-key", "k"]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [("--hf-overrides", '{"max_position_embeddings": 9}'), ('--hf-overrides={"max_position_embeddings": 9}',)],
+    ids=["separate", "equals"],
+)
+def test_the_users_own_hf_overrides_merge_with_speech_off(tmp_path, args):
+    done, argv, _ = _run(tmp_path, {}, *args)
+    assert done.returncode == 0, done.stderr
+    assert _override(argv) == {"asr_enabled": False, "max_position_embeddings": 9}
+
+
+def test_an_invalid_user_hf_overrides_is_refused(tmp_path):
+    done, argv, _ = _run(tmp_path, {}, "--hf-overrides", "[1]")
+    assert done.returncode == 2 and argv == []
+    assert "invalid --hf-overrides" in done.stderr
+
+
+def test_startup_tuning_and_the_speech_fallback_work_together(tmp_path):
+    _cache_baked_model(tmp_path)
+    done, argv, cache_env = _run(
+        tmp_path,
+        {"DECISION_SPEECH_INPUT": "1", "STARTUP_MODE": "fast", "CUDA_GRAPH_SIZES": "1,2,4"},
+        "--hf-overrides",
+        '{"max_position_embeddings": 9}',
+        "--api-key",
+        "k",
+        config=PUBLISHED,
+    )
+    assert done.returncode == 0, done.stderr
+    assert _override(argv) == {**FALLBACK, "max_position_embeddings": 9}
+    assert argv[argv.index("--optimization-level") + 1] == "1"
+    assert argv[argv.index("--cudagraph-capture-sizes") + 1 : argv.index("--cudagraph-capture-sizes") + 4] == [
+        "1",
+        "2",
+        "4",
+    ]
+    assert argv[-2:] == ["--api-key", "k"]
+    assert cache_env["VLLM_CACHE_ROOT"] == str(tmp_path / "cache" / "vllm")
