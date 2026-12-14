@@ -1134,12 +1134,20 @@ def _internal_answer_to_decisions(
 
 
 def _check_spec_questions(renderer: SpecRenderer, questions: list[tuple[str, Question]]) -> None:
-    """With `decision_specs`, vLLM 0.32's request limits, checked before any read: at most 64 questions and
-    each question's option rules. Raises QuestionError."""
-    if len(questions) > renderer.max_questions:
-        raise QuestionError(f"questions: at most {renderer.max_questions} for this model")
+    """With `decision_specs`, each question's option rules (vLLM 0.32's build_question), checked before any
+    read. The question count is the request models' MAX_QUESTIONS, as without specs (granite-switch's route
+    allows 64). Raises QuestionError with the question's name in `loc`."""
     for name, q in questions:
-        renderer.parse_question(name, q.type, q.instructions, q.criteria)
+        try:
+            renderer.parse_question(name, q.type, q.instructions, q.criteria)
+        except QuestionError as e:
+            raise QuestionError(str(e), ("questions", name)) from e
+
+
+def _question_error_response(e: QuestionError) -> JSONResponse:
+    """jev's 422 body for a request the checkpoint's spec refuses, shaped as `_validation_error_response`'s."""
+    detail = [{"loc": ["body", *e.loc], "msg": str(e), "type": "value_error"}]
+    return JSONResponse(content={"detail": detail}, status_code=int(HTTPStatus.UNPROCESSABLE_ENTITY))
 
 
 async def _handle_systemone(raw_request: Request) -> Response:
@@ -1170,15 +1178,20 @@ async def _handle_systemone(raw_request: Request) -> Response:
 
     read_options = ReadOptions(req.cache_salt)
     if isinstance(renderer, SpecRenderer):
+        # What the spec refuses gets jev's 422, as on a checkpoint without specs (the official route answers 400).
         try:
-            read_options = ReadOptions(
-                req.cache_salt,
-                renderer.select_adapter(req.chat_template_kwargs),
-                req.instructions or None,
-            )
+            adapter = renderer.select_adapter(req.chat_template_kwargs)
+        except QuestionError as e:
+            return _question_error_response(QuestionError(str(e), ("chat_template_kwargs",)))
+        try:
+            renderer.check_request_instructions(adapter, req.instructions)
+        except QuestionError as e:
+            return _question_error_response(QuestionError(str(e), ("instructions",)))
+        try:
             _check_spec_questions(renderer, list(req.questions.items()))
         except QuestionError as e:
-            return _error(HTTPStatus.BAD_REQUEST, str(e))
+            return _question_error_response(e)
+        read_options = ReadOptions(req.cache_salt, adapter, req.instructions or None)
 
     danger_zone = raw_request.headers.get(DANGER_ZONE_HEADER, "").strip().lower() == "true"
     try:

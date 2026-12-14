@@ -33,13 +33,17 @@ _LETTERS = len(string.ascii_uppercase)
 _CHOICE_CAP = 255
 _NOUL_CAP = 2
 _SCORE_CAP = len(string.digits)
-_MAX_QUESTIONS = 64
 # The caller kwargs a read accepts (granite-switch's `_CALLER_KWARGS`).
 _CALLER_KWARGS = frozenset({"adapter_name", "enable_thinking"})
 
 
 class QuestionError(ValueError):
-    """The request or the checkpoint's spec cannot serve this question. The routes answer HTTP 400."""
+    """The request or the checkpoint's spec cannot serve this question. /v1/systemone answers jev's 422
+    (`loc` names the request field), /v1/decisions answers 400."""
+
+    def __init__(self, message: str, loc: tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.loc = loc
 
 
 def _decision_spec_module() -> ModuleType:
@@ -98,8 +102,6 @@ class SpecRenderer:
     """Renders questions for a checkpoint's decision adapters from their specs. Not interchangeable
     with the legacy renderer callable: a spec needs the question's type and option names."""
 
-    max_questions = _MAX_QUESTIONS
-
     def __init__(
         self,
         tok: Any,
@@ -155,6 +157,15 @@ class SpecRenderer:
                 f"decision adapters: {sorted(self.specs)}"
             )
         return name
+
+    def check_request_instructions(self, adapter: str, request_instructions: str | None) -> None:
+        """Refuse request-level instructions before any read when the adapter's spec rejects them (the
+        render would refuse them too, but only once the read has started)."""
+        text = self._ds.text_of(request_instructions) if request_instructions else ""
+        if text and self._adapters[adapter].spec["request_instructions"] == "reject":
+            raise QuestionError(
+                "request-level instructions are not supported by this decision adapter; put the context in the state"
+            )
 
     def parse_question(self, qid: str, qtype: str, instructions: Any, criteria: Any) -> ParsedQuestion:
         """vLLM 0.32's `build_question`: options, limits and instructions text, with its errors.

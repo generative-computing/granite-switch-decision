@@ -168,12 +168,13 @@ class Served:
         return self.official.run(request)
 
     def compare(self, request: dict[str, Any], *, noul: bool = False) -> None:
-        """The plugin sends what the official strategy reads, or both refuse. One question per request."""
+        """The plugin sends what the official strategy reads, or both refuse. One question per request.
+        The official route refuses with 400; /v1/systemone keeps jev's 422."""
         try:
             expected = self.official_run(request)
         except StructuredDecisionError as e:
             resp = self.systemone(request)
-            assert resp.status_code == 400, (
+            assert resp.status_code == 422, (
                 f"official refused ({e}) but the plugin answered {resp.status_code}: {resp.text}"
             )
             assert not self.reads
@@ -351,19 +352,70 @@ def test_option_limits_follow_vllm(tok, monkeypatch, name):
         assert served.systemone(request).status_code == 422, name
 
 
-def test_more_than_64_questions_is_refused_as_the_official_route_does(tok, monkeypatch):
+def _questions(count: int) -> dict[str, Any]:
+    return {"state": "s", "questions": {f"q{i}": {"type": "noul", "instructions": "q?"} for i in range(count)}}
+
+
+def test_a_spec_checkpoint_takes_400_questions_where_the_official_route_takes_64(tok, monkeypatch):
     served = Served(tok, monkeypatch)
-    for count, ok in ((64, True), (65, False)):
-        request = {"state": "s", "questions": {f"q{i}": {"type": "noul", "instructions": "q?"} for i in range(count)}}
-        if ok:
-            served.official_run(request)
-            assert served.systemone(request).status_code == 200
-        else:
-            with pytest.raises(StructuredDecisionError, match="at most 64"):
-                served.official_run(request)
-            resp = served.systemone(request)
-            assert resp.status_code == 400 and "at most 64" in resp.text
-            assert not served.reads
+    served.official_run(_questions(64))
+    with pytest.raises(StructuredDecisionError, match="at most 64"):
+        served.official_run(_questions(65))
+    for count in (65, 400):
+        assert served.systemone(_questions(count)).status_code == 200, count
+        assert len(served.reads) == count
+    resp = served.systemone(_questions(401))
+    # The request model refuses it, as on a checkpoint without specs.
+    assert resp.status_code == 422 and "1-400" in resp.text
+    assert not served.reads
+
+
+def test_a_spec_checkpoint_takes_400_questions_on_the_decisions_route(tok, monkeypatch):
+    served = Served(tok, monkeypatch)
+
+    def body(count):
+        return {
+            "model": "granite-switch",
+            "input": "s",
+            "questions": [{"type": "predicate", "name": f"q{i}", "instructions": "q?"} for i in range(count)],
+        }
+
+    assert served.client.post("/v1/decisions", json=body(400)).status_code == 200
+    assert served.client.post("/v1/decisions", json=body(401)).status_code == 400
+
+
+SPEC_REJECTIONS = {
+    # name: (request extras, spec kwargs, the detail's loc after "body")
+    "unknown-adapter": ({"chat_template_kwargs": {"adapter_name": "guardian-core"}}, {}, ["chat_template_kwargs"]),
+    "unsupported-kwarg": ({"chat_template_kwargs": {"documents": [{"text": "x"}]}}, {}, ["chat_template_kwargs"]),
+    "thinking-on": ({"chat_template_kwargs": {"enable_thinking": True}}, {}, ["chat_template_kwargs"]),
+    "instructions-rejected": (
+        {"instructions": "Answer strictly."},
+        {"request_instructions": "reject"},
+        ["instructions"],
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(SPEC_REJECTIONS))
+def test_spec_rejections_get_jevs_422_on_systemone(tok, monkeypatch, name):
+    extras, spec_kwargs, loc = SPEC_REJECTIONS[name]
+    served = Served(tok, monkeypatch, spec_kwargs=spec_kwargs)
+    request = _request("noul", "s", "q?", None, **extras)
+    with pytest.raises(StructuredDecisionError):
+        served.official_run(request)
+    resp = served.systemone(request)
+    assert resp.status_code == 422, resp.text
+    (detail,) = resp.json()["detail"]
+    assert detail["loc"] == ["body", *loc] and detail["type"] == "value_error" and detail["msg"]
+    assert not served.reads
+
+
+def test_a_refused_option_list_names_its_question_in_the_422(tok, monkeypatch):
+    served = Served(tok, monkeypatch)
+    resp = served.systemone(_request("choice", "s", "q?", {f"o{i}": "d" for i in range(27)}))
+    assert resp.status_code == 422
+    assert resp.json()["detail"][0]["loc"] == ["body", "questions", "q"]
 
 
 def test_a_narrow_label_pool_caps_every_question_type(tok, monkeypatch):
@@ -448,7 +500,7 @@ def test_an_explicit_label_list_over_255_options_is_refused_by_the_wire_model(to
 def test_the_letters_pool_still_refuses_27_options(tok, monkeypatch):
     served = Served(tok, monkeypatch)
     resp = served.systemone(_request("choice", "s", "q?", {f"o{i}": "d" for i in range(27)}))
-    assert resp.status_code == 400 and "at most 26 options" in resp.text
+    assert resp.status_code == 422 and "at most 26 options" in resp.text
     assert not served.reads
 
 
@@ -456,7 +508,7 @@ def test_a_wide_list_is_limited_to_the_spec_it_has(tok, monkeypatch):
     served = Served(tok, monkeypatch, spec_kwargs={"labels": WIDE_LABELS[:40]})
     assert served.systemone(_request("choice", "s", "q?", {f"o{i}": "d" for i in range(40)})).status_code == 200
     resp = served.systemone(_request("choice", "s", "q?", {f"o{i}": "d" for i in range(41)}))
-    assert resp.status_code == 400 and "at most 40 options" in resp.text
+    assert resp.status_code == 422 and "at most 40 options" in resp.text
 
 
 @pytest.mark.parametrize("case", [c for c in CASES if c[0] != "choice-wide"], ids=lambda c: c[0])

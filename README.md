@@ -349,8 +349,14 @@ later. For a smaller memory footprint, use a smaller checkpoint.
 For a checkpoint with `decision_specs`, a request that granite-switch's route accepts gets the same prompt
 tokens and reads the same labels here: option text and order, labels, the yes/no order, request-level
 `instructions` (as the spec's `request_instructions` allows), `chat_template_kwargs.adapter_name`, thinking
-off, the 64-question and option-count limits, and the per-read control-token and prompt-tail checks. The
-tests run granite-switch's strategy class next to the plugin to check it. What still differs, on purpose:
+off, the option-count limits, and the per-read control-token and prompt-tail checks. The tests run
+granite-switch's strategy class next to the plugin to check it. What still differs, on purpose:
+
+- **Errors and question count.** `/v1/systemone` keeps the contract it has for every checkpoint. A request the
+  spec refuses (an unknown `adapter_name`, other `chat_template_kwargs`, thinking on, request-level
+  `instructions` the spec rejects, or options a question cannot take) gets jev's 422 body, with `loc` naming
+  the field. granite-switch's route answers 400. A request can have up to 400 questions, where granite-switch's
+  route allows 64. `/v1/decisions` answers 400 for all of these, as it does without `decision_specs`.
 
 - **Wire format.** The plugin validates jev's request schema, which is stricter than vLLM's: `model` is
   required, unknown fields are refused, `images`, `audio`, `videos`, `joint` and a non-zero `priority` are
