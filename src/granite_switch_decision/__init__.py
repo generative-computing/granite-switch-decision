@@ -14,4 +14,4 @@ else from `renderer.py` (the published 4.1 adapter's trained prompt convention);
 has no knowledge of any specific adapter.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
