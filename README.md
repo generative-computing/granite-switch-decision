@@ -51,8 +51,8 @@ works on both. There are two variants of each release:
 
 | Tag | What it is |
 |---|---|
-| `latest`, `0.2.0` | Decisions and chat. Use this unless you need speech. |
-| `latest-asr`, `0.2.0-asr` | The same, plus the speech model ([`ibm-granite/granite-speech-5.0-470m-turboctc`](https://huggingface.co/ibm-granite/granite-speech-5.0-470m-turboctc)) built in, so `/v1/chat/completions` accepts spoken input (see [Speech input](#speech-input-optional)). About 1 GB larger. |
+| `latest`, `0.3.0` | Decisions and chat. Use this unless you need speech. |
+| `latest-asr`, `0.3.0-asr` | The same, plus the speech model ([`ibm-granite/granite-speech-5.0-470m-turboctc`](https://huggingface.co/ibm-granite/granite-speech-5.0-470m-turboctc)) built in, so `/v1/chat/completions` accepts spoken input (see [Speech input](#speech-input-optional)). About 1 GB larger. |
 
 `latest` and `latest-asr` always point at the newest release of their variant; the version tags stay
 fixed, so use one of those when you want a repeatable deployment. The pull is about 9 GB and the image takes
@@ -65,7 +65,7 @@ hf download ibm-granite/granite-switch-4.1-8b --local-dir /srv/models/granite-sw
 # Run the image
 docker run -d --name gss --gpus all --ipc=host -p 8000:8000 \
     -v /srv/models/granite-switch-4.1-8b:/repository:ro \
-    ghcr.io/generative-computing/granite-switch-decision:0.2.0
+    ghcr.io/generative-computing/granite-switch-decision:0.3.0
 ```
 
 Loading takes a few minutes; follow it with `docker logs -f gss`. `--ipc=host` is vLLM's usual
@@ -86,7 +86,7 @@ accepts `vllm>=0.26,<0.33`.
 
 ```bash
 pip install "granite-switch[vllm]==0.1.1" "transformers>=5.16"
-pip install "git+https://github.com/generative-computing/granite-switch-decision@v0.2.0"
+pip install "git+https://github.com/generative-computing/granite-switch-decision@v0.3.0"
 export VLLM_PLUGINS=register_granite_switch,granite_switch_decision
 export DECISION_INVOCATION_MARKER="### DECISION"
 vllm serve ibm-granite/granite-switch-4.1-8b --served-model-name granite-switch \
@@ -177,7 +177,7 @@ gateway that authenticates callers, or turn on vLLM's `--api-key`, which `serve.
 
 ```bash
 docker run -d --gpus all --ipc=host -p 8000:8000 -v /srv/models/granite-switch-4.1-8b:/repository:ro \
-    ghcr.io/generative-computing/granite-switch-decision:0.2.0 --api-key "$KEY"
+    ghcr.io/generative-computing/granite-switch-decision:0.3.0 --api-key "$KEY"
 ```
 
 In vLLM 0.30.0 that key check covers every `/v1` route, including `/v1/decisions` and
@@ -323,7 +323,7 @@ Triton its compiled kernels under it when it is writable, so mounting a volume t
 docker run -d --name gss --gpus all --ipc=host -p 8000:8000 \
     -v /srv/models/granite-switch-4.1-8b:/repository:ro \
     -v gss-cache:/cache \
-    ghcr.io/generative-computing/granite-switch-decision:0.2.0
+    ghcr.io/generative-computing/granite-switch-decision:0.3.0
 ```
 
 keeps both across restarts, and a restart skips most of the compile cost. The caches are keyed on
