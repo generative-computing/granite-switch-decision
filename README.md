@@ -441,8 +441,10 @@ endpoints differ in some wire details: this plugin follows jev's format and Open
 
 The unit and spec tests run in CI, with no GPU. The scripts in `scripts/` check a running server from
 outside; they take `--base-url` and use only the standard library unless noted. We have run them on vLLM
-0.30.0 with H100 GPUs, serving the 8b and the 30b, mostly on the pip install. We have not run the published
-images with `docker run` on amd64.
+0.30.0 with H100 GPUs, serving the 8b and the 30b, mostly on the pip install. An image built from the 0.3.0
+code also passed `e2e_check.py`, `probe_check.py` and `accuracy_check.py` on one H100 under enroot, with the 8b and
+with a checkpoint that has `decision_specs` and two-letter labels (including `choice` questions with 40 and 150
+options). We have not run the published images with `docker run` on amd64.
 
 ```bash
 pip install -e ".[dev]" && pytest      # unit and spec tests, no GPU
